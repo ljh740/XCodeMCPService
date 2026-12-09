@@ -101,11 +101,37 @@ struct BridgeToolCompatibilityTests {
         }
     }
 
+    @Test("Guide tools are exposed and routed over the existing HTTP MCP endpoint")
+    func guideToolsOverHTTP() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("GuideHTTP-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = XcodeGuideSource(serverName: "xcode-tools", developerDirectory: URL(fileURLWithPath: "/fixture/Developer"), xcodeVersion: "27.2", xcodeBuild: "27B52")
+        let store = XcodeGuideStore(cacheRoot: root, sourceProvider: { _ in source }, exporter: { _, directory in
+            let guide = directory.appendingPathComponent("swiftui")
+            try FileManager.default.createDirectory(at: guide, withIntermediateDirectories: true)
+            try Data("---\ndescription: SwiftUI guidance\n---\nRead me".utf8).write(to: guide.appendingPathComponent("SKILL.md"))
+        })
+        try await withBridge(tool: Tool(name: "XcodeRead", description: "Read", inputSchema: [:]), guideStore: store) { http, sessionID in
+            let listed = try resultObject(await http.routeRequest(try request(method: "tools/list", id: 2, sessionID: sessionID)))
+            let tools = try #require(listed["tools"] as? [[String: Any]])
+            #expect(tools.contains { $0["name"] as? String == XcodeGuideTools.listName })
+            #expect(tools.contains { $0["name"] as? String == XcodeGuideTools.readName })
+            for (id, tool, args) in [(3, XcodeGuideTools.listName, [String: Value]()), (4, XcodeGuideTools.readName, ["name": Value.string("swiftui"), "expectedBuild": Value.string("27B52")])] {
+                let payload = try resultObject(await http.routeRequest(try request(method: "tools/call", id: id, params: ["name": .string(tool), "arguments": .object(args)], sessionID: sessionID)))
+                #expect(payload["isError"] as? Bool == false)
+                let result = try #require(payload["structuredContent"] as? [String: Any])
+                #expect(result["xcodeBuild"] as? String == "27B52")
+            }
+        }
+        await store.shutdown()
+    }
+
     private func withBridge(
         tool: Tool,
         namespaced: Bool = false,
         result: CallTool.Result = .init(),
         expectedArguments: [String: Value]? = nil,
+        guideStore: XcodeGuideStore? = nil,
         operation: (HTTPServer, String) async throws -> Void
     ) async throws {
         let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
@@ -134,7 +160,7 @@ struct BridgeToolCompatibilityTests {
                 let lldb = LLDBSessionController()
                 let server = Server(name: "FixtureGateway", version: "1.0", capabilities: .init(tools: .init()))
                 await BridgeServer.registerHandlers(
-                    on: server, aggregator: aggregator, router: router, lldbController: lldb
+                    on: server, aggregator: aggregator, router: router, lldbController: lldb, guideStore: guideStore
                 )
                 return McpServerSession(server: server, onClose: { await lldb.shutdown() })
             }

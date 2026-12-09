@@ -24,6 +24,13 @@ struct BridgeServerInstructionsTests {
         }
     }
 
+    @Test("serverInstructions discovers every guide tool")
+    func instructionsCoverGuides() {
+        for tool in XcodeGuideTools.advertisedTools() {
+            #expect(BridgeServer.serverInstructions.contains(tool.name))
+        }
+    }
+
     @Test("serverInstructions stays within the client truncation budget")
     func instructionsWithinByteBudget() {
         let byteCount = BridgeServer.serverInstructions.utf8.count

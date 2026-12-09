@@ -52,6 +52,21 @@ xcrun mcp-server status
 - **macOS 状态栏应用** — 可视化服务状态，一键启停
 - **真机解锁提醒** — `RunAllTests` / `RunSomeTests` / `RunProject` 目标为真机时，等构建完成（DerivedData 出现新的构建日志）后再通过 `devicectl` 轮询锁屏状态；设备持续锁定 30 秒后，状态栏应用在每块屏幕上持续显示仿 Apple Intelligence 的边缘流光和抖动提示，直到解锁或调用结束、被取消
 
+### Apple Xcode 指南
+
+Bridge 为所有接入的 MCP 客户端提供两个共享的只读工具：
+
+| 工具 | 用途 |
+|------|------|
+| `xcode_guides_list` | 列出 Apple 指南摘要、引用文件路径及实际绑定的 Xcode build。 |
+| `xcode_guides_read` | 按 `name` 和可选的相对 `path` 读取内容，默认读取 `SKILL.md`；可传入列表中的 `expectedBuild`，版本变化时明确报错。 |
+
+首次使用时，服务使用当前下游实际解析出的 `DEVELOPER_DIR` 执行 `xcrun agent skills export --output-dir …`。导出成功后按 Xcode 路径与 build 缓存在 `~/Library/Caches/XCodeMCPService/Guides`，多个客户端共享同一次导出。导出失败明确报错，不用旧版冒充新版。所选 Xcode 必须支持该导出命令；若安装目录的 build 已变化而下游仍绑定旧版，需要先重连该下游。显式 `MCP_XCODE_PID` 绑定目前无法核验对应 build，因此不提供指南。多个 Xcode 下游同时运行时，两个工具均需传 `serverName`。
+
+读取结果包含 `content`、`totalCharacters` 和 `nextOffset`；存在 `nextOffset` 时继续读取，直到该字段消失。`offset`、`limit` 按 Unicode 字符计数，默认每次 8000，最多 16000。文件必须是导出目录内不超过 2 MiB 的普通 UTF-8 文本，拒绝路径越界和符号链接。引用脚本只返回文本，不由这些工具执行。
+
+更新服务并重连客户端即可发现工具，无需修改 MCP 地址。这不会安装 Codex／Claude 原生 skill，也不保证客户端自动加载；现有项目规则继续保留。
+
 ### LLDB 回收
 
 在提供 `lldb-mcp` 的 Xcode 版本上，每个 HTTP 会话拥有独立的 LLDB 适配器，空闲 30 分钟后回收。LLDB 调用默认保留原有最长请求预算（`bridge.timeout` 与 `bridge.toolTimeouts` 中的最大值，单位毫秒），可通过 `bridge.toolTimeouts["lldb__command"]` 等 LLDB 工具名覆盖单次调用超时。初始化使用 `bridge.capabilityTimeout`。调用超时或取消时关闭该会话的适配器，可能结束由它创建的调试会话，后续调用会重新启动适配器。关闭会话也会取消尚未完成的适配器初始化。

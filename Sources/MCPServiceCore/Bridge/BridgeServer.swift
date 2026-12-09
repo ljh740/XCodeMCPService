@@ -15,11 +15,8 @@ public actor BridgeServer {
 
     /// initialize 响应中的 server instructions。
     ///
-    /// 只描述 bridge 自身新增的能力：LLDB 工具组既不存在于上游 Xcode MCP，
-    /// 也不在 Xcode 注入宿主提示词的 AgentSystemPromptAddition 模板中，
-    /// 因此除本 bridge 外没有任何地方会说明它们。
-    ///
-    /// 上游 Xcode 工具的用法引导由 Apple 的模板和宿主侧提示词负责，此处不重复。
+    /// 只描述 bridge 自身新增的 LLDB 与 Apple 指南入口；正文由只读工具按需提供。
+    /// 上游 Xcode 工具的用法引导由宿主侧提示词负责，此处不重复。
     /// 在 tool search 的 deferred 模式下该字段会常驻模型上下文，保持精简。
     static let serverInstructions = """
         Bridges the local Xcode MCP server for the currently selected Xcode installation, \
@@ -30,6 +27,10 @@ public actor BridgeServer {
         call lldb_refresh_sessions first. lldb__session_create and lldb__session_close depend \
         on the selected Xcode's lldb-mcp and may report the capability as unavailable; \
         sessions attached from Xcode still work.
+
+        For Apple guidance on SwiftUI, App Intents, performance/xctrace, testing or device interaction, \
+        call xcode_guides_list, then xcode_guides_read for the matching guide and references. \
+        These are versioned read-only documents, not installed client skills; scripts are not executed.
         """
 
     // MARK: - Properties
@@ -37,6 +38,7 @@ public actor BridgeServer {
     private let configPath: String?
     private let configManager: ConfigManager
 
+    private var guideStore: XcodeGuideStore?
     private var clientManager: StdioClientManager?
     private var aggregator: CapabilityAggregator?
     private var router: RequestRouter?
@@ -170,7 +172,11 @@ public actor BridgeServer {
             URL(fileURLWithPath: server.command).lastPathComponent == "xcrun"
                 && server.args.first == "mcpbridge"
         })?.env?["DEVELOPER_DIR"]
-        let factory: McpServerFactory = { [aggregator, router] in
+        let guideStore = XcodeGuideStore(sourceProvider: { serverName in
+            try await clientManager.currentGuideSource(serverName: serverName)
+        })
+        self.guideStore = guideStore
+        let factory: McpServerFactory = { [aggregator, router, guideStore] in
             let lldbController = LLDBSessionController(
                 developerDirectoryOverride: lldbDeveloperDirectoryOverride,
                 operationTimeoutMs: lldbOperationTimeoutMs,
@@ -191,7 +197,8 @@ public actor BridgeServer {
                 on: server,
                 aggregator: aggregator,
                 router: router,
-                lldbController: lldbController
+                lldbController: lldbController,
+                guideStore: guideStore
             )
             return McpServerSession(
                 server: server,
@@ -322,6 +329,9 @@ public actor BridgeServer {
         }
         self.xcodeSwitchCoordinator = nil
 
+        if let guideStore { await guideStore.shutdown() }
+        self.guideStore = nil
+
         // 1. 生命周期管理器
         if let lifecycleManager {
             await lifecycleManager.gracefulShutdownAll()
@@ -369,21 +379,27 @@ public actor BridgeServer {
         on server: Server,
         aggregator: CapabilityAggregator,
         router: RequestRouter,
-        lldbController: LLDBSessionController
+        lldbController: LLDBSessionController,
+        guideStore: XcodeGuideStore? = nil
     ) async {
         // ListTools
         await server.withMethodHandler(ListTools.self) { _ in
             let lldbTools = LLDBSessionController.advertisedTools()
-            let reservedToolNames = Set(lldbTools.map(\.name))
+            let guideTools = guideStore == nil ? [] : XcodeGuideTools.advertisedTools()
+            let reservedToolNames = Set((lldbTools + guideTools).map(\.name))
             let tools = await aggregator.getAggregatedTools()
                 .filter { !reservedToolNames.contains($0.name) }
             return ListTools.Result(
-                tools: tools.map(\.tool) + lldbTools
+                tools: tools.map(\.tool) + lldbTools + guideTools
             )
         }
 
         // CallTool
         await server.withMethodHandler(CallTool.self) { params in
+            if let guideStore,
+               let result = await XcodeGuideTools.call(name: params.name, arguments: params.arguments, store: guideStore) {
+                return result
+            }
             if let lldbResult = await lldbController.routeToolCall(
                 toolName: params.name,
                 args: params.arguments

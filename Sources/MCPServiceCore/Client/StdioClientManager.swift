@@ -359,6 +359,19 @@ public actor StdioClientManager: StdioClientManaging {
         servers[name]?.launch
     }
 
+    /// 指南必须来自实际下游绑定；固定路径也重新读取磁盘版本以发现原路径升级。
+    func currentGuideSource(serverName: String?) async throws -> XcodeGuideSource {
+        let (name, launch) = try XcodeGuideSource.selectLaunch(servers.mapValues(\.launch), serverName: serverName)
+        guard let directory = launch.environment["DEVELOPER_DIR"] else {
+            throw XcodeGuideError.unavailable("The active Xcode bridge has no resolved DEVELOPER_DIR.")
+        }
+        let runtime = try await DefaultXcodeRuntimeResolver().resolve(developerDirectoryOverride: directory)
+        guard servers[name]?.launch == launch else {
+            throw XcodeGuideError.unavailable("Xcode binding changed during discovery. Retry xcode_guides_list.")
+        }
+        return try XcodeGuideSource.verified(serverName: name, launch: launch, runtime: runtime)
+    }
+
     /// 获取所有运行中的服务器名称
     public func getActiveServers() -> [String] {
         Array(servers.keys)

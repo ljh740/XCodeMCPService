@@ -52,6 +52,21 @@ xcrun mcp-server status
 - **macOS status bar app** — Visual service status, one-click start/stop
 - **Device unlock reminder** — While `RunAllTests` / `RunSomeTests` / `RunProject` target a physical device, the service waits for the build to finish (a new build log in DerivedData), then polls the lock state via `devicectl`; once the device has stayed locked for 30 seconds, the status bar app shows an Apple Intelligence–style glowing edge and a shaking reminder on every display until the device is unlocked or the call ends or is cancelled
 
+### Apple Xcode guides
+
+The bridge provides two read-only tools shared by all connected MCP clients:
+
+| Tool | Purpose |
+|------|---------|
+| `xcode_guides_list` | Lists Apple guide summaries, reference file paths, and the bound Xcode build. |
+| `xcode_guides_read` | Reads `name` plus an optional relative `path` (default `SKILL.md`). Use `expectedBuild` from the list to reject a version change. |
+
+On first use, the service runs `xcrun agent skills export --output-dir …` with the active downstream's resolved `DEVELOPER_DIR`. Completed exports are cached under `~/Library/Caches/XCodeMCPService/Guides`, keyed by Xcode path and build. Concurrent clients share the export. Errors are explicit; an older build is never substituted after a failed export. The selected Xcode must support the export command. If its on-disk build changed since the downstream started, reconnect that downstream first. Explicit `MCP_XCODE_PID` bindings are currently rejected because the matching build cannot be verified. With multiple active Xcode servers, pass `serverName` to both tools.
+
+Read results include `content`, `totalCharacters`, and `nextOffset`. Continue reading with that offset until it is absent; `offset` and `limit` count Unicode characters (default limit 8000, maximum 16000). Files must be regular UTF-8 text, at most 2 MiB, inside the exported guide; traversal and symbolic links are rejected. Referenced scripts are returned as text and are never executed by these tools.
+
+Updating the service and reconnecting clients exposes these tools without changing MCP URLs. This does not install native Codex/Claude skills or guarantee automatic loading. Existing project rules remain in place.
+
 ### LLDB cleanup
 
 On Xcode versions that provide `lldb-mcp`, each HTTP session owns its LLDB adapter. Idle adapters are reclaimed after 30 minutes. LLDB calls default to the existing longest request budget (`max(bridge.timeout, bridge.toolTimeouts)` in milliseconds); `bridge.toolTimeouts["lldb__command"]` and other LLDB tool names override individual calls. Initialization uses `bridge.capabilityTimeout`. A timeout or cancellation closes that session’s adapter and may end debug sessions it created. A later call starts a new adapter. Closing a session also cancels pending adapter initialization.
