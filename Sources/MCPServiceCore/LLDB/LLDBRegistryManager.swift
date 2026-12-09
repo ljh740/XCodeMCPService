@@ -11,6 +11,7 @@ struct LLDBRegistryEntry: Sendable, Equatable {
     let processExecutablePath: String?
     let parentProcessIdentifier: Int32?
     let parentProcessExecutablePath: String?
+    let processStartTime: UInt64?
 
     init(
         fileURL: URL,
@@ -19,7 +20,8 @@ struct LLDBRegistryEntry: Sendable, Equatable {
         contents: String,
         processExecutablePath: String? = nil,
         parentProcessIdentifier: Int32? = nil,
-        parentProcessExecutablePath: String? = nil
+        parentProcessExecutablePath: String? = nil,
+        processStartTime: UInt64? = nil
     ) {
         self.fileURL = fileURL
         self.processIdentifier = processIdentifier
@@ -28,6 +30,7 @@ struct LLDBRegistryEntry: Sendable, Equatable {
         self.processExecutablePath = processExecutablePath
         self.parentProcessIdentifier = parentProcessIdentifier
         self.parentProcessExecutablePath = parentProcessExecutablePath
+        self.processStartTime = processStartTime
     }
 
     var belongsToLLDBMultiplexer: Bool {
@@ -74,6 +77,11 @@ protocol LLDBProcessChecking: Sendable {
     func isProcessRunning(_ processIdentifier: Int32) -> Bool
     func executablePath(for processIdentifier: Int32) -> String?
     func parentProcessIdentifier(for processIdentifier: Int32) -> Int32?
+    func startTime(for processIdentifier: Int32) -> UInt64?
+}
+
+extension LLDBProcessChecking {
+    func startTime(for processIdentifier: Int32) -> UInt64? { nil }
 }
 
 struct DefaultLLDBProcessChecker: LLDBProcessChecking, Sendable {
@@ -93,6 +101,14 @@ struct DefaultLLDBProcessChecker: LLDBProcessChecking, Sendable {
         let terminatorIndex = buffer.firstIndex(of: 0) ?? min(Int(length), buffer.count)
         let bytes = buffer[..<terminatorIndex].map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
+    }
+
+    func startTime(for processIdentifier: Int32) -> UInt64? {
+        guard processIdentifier > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = proc_pidinfo(processIdentifier, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info)))
+        guard size == MemoryLayout.size(ofValue: info) else { return nil }
+        return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
     func parentProcessIdentifier(for processIdentifier: Int32) -> Int32? {
@@ -176,16 +192,19 @@ struct DefaultLLDBRegistryManager: LLDBRegistryManaging, Sendable {
     private let directoryURL: URL
     private let processChecker: any LLDBProcessChecking
     private let connectionChecker: any LLDBConnectionChecking
+    private let signalProcess: @Sendable (Int32, Int32) -> Int32
 
     init(
         directoryURL: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".lldb", isDirectory: true),
         processChecker: any LLDBProcessChecking = DefaultLLDBProcessChecker(),
-        connectionChecker: any LLDBConnectionChecking = DefaultLLDBConnectionChecker()
+        connectionChecker: any LLDBConnectionChecking = DefaultLLDBConnectionChecker(),
+        signalProcess: @escaping @Sendable (Int32, Int32) -> Int32 = { kill($0, $1) }
     ) {
         self.directoryURL = directoryURL
         self.processChecker = processChecker
         self.connectionChecker = connectionChecker
+        self.signalProcess = signalProcess
     }
 
     func snapshot() async -> LLDBRegistrySnapshot {
@@ -233,25 +252,55 @@ struct DefaultLLDBRegistryManager: LLDBRegistryManaging, Sendable {
         for entry in entries {
             guard entry.wasSpawnedByLLDBMultiplexer,
                   let processIdentifier = entry.processIdentifier,
-                  processChecker.isProcessRunning(processIdentifier),
-                  let capturedExecutablePath = entry.processExecutablePath,
-                  URL(fileURLWithPath: capturedExecutablePath).lastPathComponent == "lldb",
-                  processChecker.executablePath(for: processIdentifier) == capturedExecutablePath
-            else {
+                  processIdentifier > 0
+            else { continue }
+            guard processChecker.isProcessRunning(processIdentifier) else {
+                terminated.append(processIdentifier)
                 continue
             }
-
-            kill(pid_t(processIdentifier), SIGTERM)
-            for _ in 0..<20 where processChecker.isProcessRunning(processIdentifier) {
-                try? await Task.sleep(for: .milliseconds(50))
+            // 清理重试可能晚于 PID 复用，启动时间改变说明原进程已经退出。
+            if let capturedStart = entry.processStartTime {
+                guard let currentStart = processChecker.startTime(for: processIdentifier) else { continue }
+                if currentStart != capturedStart {
+                    terminated.append(processIdentifier)
+                    continue
+                }
             }
-            if processChecker.isProcessRunning(processIdentifier) {
-                kill(pid_t(processIdentifier), SIGKILL)
-                for _ in 0..<10 where processChecker.isProcessRunning(processIdentifier) {
+            guard let capturedExecutablePath = entry.processExecutablePath,
+                  URL(fileURLWithPath: capturedExecutablePath).lastPathComponent == "lldb",
+                  processChecker.executablePath(for: processIdentifier) == capturedExecutablePath
+            else { continue }
+
+            let termResult = signalProcess(processIdentifier, SIGTERM)
+            if termResult == 0 {
+                for _ in 0..<20 where processChecker.isProcessRunning(processIdentifier) {
                     try? await Task.sleep(for: .milliseconds(50))
                 }
             }
-            terminated.append(processIdentifier)
+            if processChecker.isProcessRunning(processIdentifier) {
+                // SIGTERM 等待期间也可能发生 PID 复用，升级信号前再次核验。
+                if let capturedStart = entry.processStartTime {
+                    guard let currentStart = processChecker.startTime(for: processIdentifier) else { continue }
+                    if currentStart != capturedStart {
+                        terminated.append(processIdentifier)
+                        continue
+                    }
+                }
+                guard processChecker.executablePath(for: processIdentifier) == capturedExecutablePath else { continue }
+                let killResult = signalProcess(processIdentifier, SIGKILL)
+                if killResult == 0 {
+                    for _ in 0..<10 where processChecker.isProcessRunning(processIdentifier) {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    }
+                }
+            }
+            if !processChecker.isProcessRunning(processIdentifier) {
+                terminated.append(processIdentifier)
+            } else {
+                bridgeLogger.warning("Unable to confirm LLDB backend exit", metadata: [
+                    "pid": "\(processIdentifier)"
+                ])
+            }
         }
 
         return terminated.sorted()
@@ -285,7 +334,8 @@ struct DefaultLLDBRegistryManager: LLDBRegistryManaging, Sendable {
                 parentProcessIdentifier: parentProcessIdentifier,
                 parentProcessExecutablePath: parentProcessIdentifier.flatMap(
                     processChecker.executablePath(for:)
-                )
+                ),
+                processStartTime: processChecker.startTime(for: processIdentifier)
             )
         }
         .sorted { $0.fileURL.lastPathComponent < $1.fileURL.lastPathComponent }

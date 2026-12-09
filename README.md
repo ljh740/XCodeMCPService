@@ -52,6 +52,12 @@ xcrun mcp-server status
 - **macOS status bar app** — Visual service status, one-click start/stop
 - **Device unlock reminder** — While `RunAllTests` / `RunSomeTests` / `RunProject` target a physical device, the service waits for the build to finish (a new build log in DerivedData), then polls the lock state via `devicectl`; once the device has stayed locked for 30 seconds, the status bar app shows an Apple Intelligence–style glowing edge and a shaking reminder on every display until the device is unlocked or the call ends or is cancelled
 
+### LLDB cleanup
+
+On Xcode versions that provide `lldb-mcp`, each HTTP session owns its LLDB adapter. Idle adapters are reclaimed after 30 minutes. LLDB calls default to the existing longest request budget (`max(bridge.timeout, bridge.toolTimeouts)` in milliseconds); `bridge.toolTimeouts["lldb__command"]` and other LLDB tool names override individual calls. Initialization uses `bridge.capabilityTimeout`. A timeout or cancellation closes that session’s adapter and may end debug sessions it created. A later call starts a new adapter. Closing a session also cancels pending adapter initialization.
+
+Startup records backend ownership before the MCP handshake finishes. Cleanup verifies process exit and retains failed cleanup records for retry every 30 seconds while the service remains running. Only confirmed owned processes are targeted; PID reuse is checked against the captured process start time. Ownership is not persisted across service restarts, and unrelated or previously orphaned LLDB processes are not automatically terminated.
+
 ## Requirements
 
 - macOS 15.0+

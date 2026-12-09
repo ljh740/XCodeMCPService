@@ -22,6 +22,7 @@ public actor PipeTransport: Transport {
     private let writeFD: Int32
     /// 用于读线程的独立 fd（dup），可独立关闭以解除阻塞
     private let readFDForThread: Int32
+    private let onReadEnd: (@Sendable () async -> Void)?
 
     public nonisolated let logger: Logger
 
@@ -41,8 +42,10 @@ public actor PipeTransport: Transport {
     public init(
         readHandle: FileHandle,
         writeHandle: FileHandle,
-        logger: Logger? = nil
+        logger: Logger? = nil,
+        onReadEnd: (@Sendable () async -> Void)? = nil
     ) {
+        self.onReadEnd = onReadEnd
         self.readFD = readHandle.fileDescriptor
         self.writeFD = writeHandle.fileDescriptor
         // 复制 read fd 用于读线程，以便在 disconnect 时独立关闭
@@ -69,9 +72,12 @@ public actor PipeTransport: Transport {
         let continuation = messageContinuation
         let mapper = idMapper
         let log = logger
+        let onReadEnd = self.onReadEnd
         Thread.detachNewThread {
             PipeTransport.blockingReadLoop(
                 fd: fd, continuation: continuation, idMapper: mapper, logger: log)
+            // SDK 的流结束不会主动失败 pending requests，显式断连结束握手和调用。
+            if let onReadEnd { Task { await onReadEnd() } }
         }
     }
 

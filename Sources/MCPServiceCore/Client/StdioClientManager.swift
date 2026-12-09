@@ -62,6 +62,15 @@ public actor StdioClientManager: StdioClientManaging {
 
     /// 启动指定名称的 MCP 服务器子进程并建立连接
     public func startServer(name: String) async throws {
+        try await startServer(name: name, onProcessStarted: nil, beforeConnectionFailure: nil)
+    }
+
+    /// LLDB 在握手完成前就需要采集子进程归属；失败清理前保留最后一次采集机会。
+    func startServer(
+        name: String,
+        onProcessStarted: (@Sendable (Int32) async -> Void)?,
+        beforeConnectionFailure: (@Sendable (Int32) async -> Void)?
+    ) async throws {
         guard let config = serverConfigs[name] else {
             throw BridgeError.serverNotFound("Server config not found: \(name)")
         }
@@ -114,14 +123,17 @@ public actor StdioClientManager: StdioClientManaging {
         launchMetadata["command"] = resolvedLaunch.command
         logger.info("Server '\(name)' process started", metadata: launchMetadata)
 
+        let client = Client(name: "mcp-forward", version: "1.0.14")
+
         // PipeTransport: 从子进程 stdout 读取，写入子进程 stdin
         let transport = PipeTransport(
             readHandle: stdoutPipe.fileHandleForReading,
             writeHandle: stdinPipe.fileHandleForWriting,
-            logger: Logger(label: "mcp.transport.pipe.\(name)")
+            logger: Logger(label: "mcp.transport.pipe.\(name)"),
+            onReadEnd: { await client.disconnect() }
         )
 
-        let client = Client(name: "mcp-forward", version: "1.0.14")
+        await onProcessStarted?(process.processIdentifier)
 
         logger.info("Server '\(name)' connecting via MCP client...")
         let connectStart = ContinuousClock.now
@@ -135,6 +147,7 @@ public actor StdioClientManager: StdioClientManaging {
                 "timeoutMs": "\(Self.connectTimeoutMs)",
                 "elapsed": "\(elapsed)",
             ])
+            await beforeConnectionFailure?(process.processIdentifier)
             process.terminationHandler = nil
             await client.disconnect()
             kill(process.processIdentifier, SIGKILL)
@@ -145,6 +158,7 @@ public actor StdioClientManager: StdioClientManaging {
         } catch {
             // Connection failed — process is useless; use SIGKILL for immediate cleanup
             // (SIGTERM may be ignored by a stuck child, causing process leaks)
+            await beforeConnectionFailure?(process.processIdentifier)
             process.terminationHandler = nil
             await client.disconnect()
             kill(process.processIdentifier, SIGKILL)

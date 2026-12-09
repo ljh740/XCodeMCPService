@@ -162,13 +162,20 @@ public actor BridgeServer {
         // 8. 设置 mcpServerFactory — 闭包 capture local let 避免 actor self 逃逸
         let serverVersion = version
         let serverInstructions = Self.serverInstructions
+        // LLDB 先前只受 HTTP 最长等待限制，保留这个预算，避免合法长命令被默认 30 秒截断。
+        let lldbOperationTimeoutMs = max(config.bridge.timeout, config.bridge.toolTimeouts.values.max() ?? config.bridge.timeout)
+        let lldbInitializationTimeoutMs = config.bridge.capabilityTimeout
+        let lldbToolTimeouts = config.bridge.toolTimeouts
         let lldbDeveloperDirectoryOverride = enabledServers.first(where: { server in
             URL(fileURLWithPath: server.command).lastPathComponent == "xcrun"
                 && server.args.first == "mcpbridge"
         })?.env?["DEVELOPER_DIR"]
         let factory: McpServerFactory = { [aggregator, router] in
             let lldbController = LLDBSessionController(
-                developerDirectoryOverride: lldbDeveloperDirectoryOverride
+                developerDirectoryOverride: lldbDeveloperDirectoryOverride,
+                operationTimeoutMs: lldbOperationTimeoutMs,
+                initializationTimeoutMs: lldbInitializationTimeoutMs,
+                toolTimeouts: lldbToolTimeouts
             )
             let server = Server(
                 name: "mcp-forward-bridge",

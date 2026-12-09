@@ -5,6 +5,9 @@ import Testing
 private struct StaticLLDBProcessChecker: LLDBProcessChecking {
     let running: Bool
     var executablePath: String? = nil
+    var processStartTime: UInt64? = nil
+
+    func startTime(for processIdentifier: Int32) -> UInt64? { processStartTime }
 
     func isProcessRunning(_ processIdentifier: Int32) -> Bool {
         running
@@ -152,6 +155,78 @@ struct LLDBRegistryManagerTests {
             .backendsSpawnedByMultiplexer(since: previous)
 
         #expect(spawned == [spawnedBackend])
+    }
+
+    @Test("Failed signals never report a live backend as terminated")
+    func failedSignalKeepsBackendUnresolved() async {
+        let entry = LLDBRegistryEntry(
+            fileURL: URL(fileURLWithPath: "/tmp/lldb-mcp-12345.json"),
+            processIdentifier: 12345, connectionURI: nil, contents: "",
+            processExecutablePath: "/fixture/lldb",
+            parentProcessIdentifier: 100,
+            parentProcessExecutablePath: "/fixture/lldb-mcp"
+        )
+        let manager = DefaultLLDBRegistryManager(
+            processChecker: StaticLLDBProcessChecker(running: true, executablePath: "/fixture/lldb"),
+            signalProcess: { _, _ in -1 }
+        )
+        #expect(await manager.terminateOwnedBackendProcesses([entry]).isEmpty)
+    }
+
+    @Test("Confirmed exited backends complete cleanup without signalling")
+    func exitedBackendCompletesCleanup() async {
+        let entry = LLDBRegistryEntry(
+            fileURL: URL(fileURLWithPath: "/tmp/lldb-mcp-12345.json"),
+            processIdentifier: 12345, connectionURI: nil, contents: "",
+            processExecutablePath: "/fixture/lldb",
+            parentProcessIdentifier: 100,
+            parentProcessExecutablePath: "/fixture/lldb-mcp"
+        )
+        let manager = DefaultLLDBRegistryManager(
+            processChecker: StaticLLDBProcessChecker(running: false),
+            signalProcess: { _, _ in Issue.record("Must not signal an exited process"); return -1 }
+        )
+        #expect(await manager.terminateOwnedBackendProcesses([entry]) == [12345])
+    }
+
+    @Test("PID reuse retires the old ownership without signalling the replacement")
+    func reusedPIDIsNeverSignalled() async {
+        let entry = LLDBRegistryEntry(
+            fileURL: URL(fileURLWithPath: "/tmp/lldb-mcp-12345.json"),
+            processIdentifier: 12345, connectionURI: nil, contents: "",
+            processExecutablePath: "/fixture/lldb",
+            parentProcessIdentifier: 100,
+            parentProcessExecutablePath: "/fixture/lldb-mcp",
+            processStartTime: 10
+        )
+        let manager = DefaultLLDBRegistryManager(
+            processChecker: StaticLLDBProcessChecker(running: true, executablePath: "/fixture/lldb", processStartTime: 20),
+            signalProcess: { _, _ in Issue.record("Must not signal a reused PID"); return -1 }
+        )
+        #expect(await manager.terminateOwnedBackendProcesses([entry]) == [12345])
+    }
+
+    @Test("Owned child process termination is verified with a real process")
+    func terminatesOwnedChild() async throws {
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("lldb")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: executable)
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = ["30"]
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let entry = LLDBRegistryEntry(
+            fileURL: directory.appendingPathComponent("registry.json"),
+            processIdentifier: process.processIdentifier, connectionURI: nil, contents: "",
+            processExecutablePath: try #require(DefaultLLDBProcessChecker().executablePath(for: process.processIdentifier)),
+            parentProcessIdentifier: ProcessInfo.processInfo.processIdentifier,
+            parentProcessExecutablePath: "/fixture/lldb-mcp"
+        )
+        let manager = DefaultLLDBRegistryManager(directoryURL: directory)
+        #expect(await manager.terminateOwnedBackendProcesses([entry]) == [process.processIdentifier])
+        #expect(!process.isRunning)
     }
 
     private func makeDirectory() throws -> URL {

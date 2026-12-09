@@ -11,11 +11,29 @@ private struct StaticLLDBRuntimeResolver: XcodeRuntimeResolving {
     }
 }
 
+private actor LLDBTestGate {
+    private var opened = false
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        guard !opened else { return }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+    func isWaiting() -> Bool { !continuations.isEmpty }
+    func open() {
+        opened = true
+        let pending = continuations
+        continuations.removeAll()
+        for continuation in pending { continuation.resume() }
+    }
+}
+
 private actor MutableLLDBRegistryManager: LLDBRegistryManaging {
     private var currentSnapshot: LLDBRegistrySnapshot
     private var queuedSnapshots: [LLDBRegistrySnapshot]
     private let quarantinedEntries: [String]
     private var terminatedProcessIdentifiers: [Int32] = []
+    private var failTermination = false
+    private var snapshotGate: LLDBTestGate?
 
     init(
         snapshot: LLDBRegistrySnapshot = .empty,
@@ -27,7 +45,10 @@ private actor MutableLLDBRegistryManager: LLDBRegistryManaging {
         self.queuedSnapshots = queuedSnapshots
     }
 
+    func setSnapshotGate(_ gate: LLDBTestGate?) { snapshotGate = gate }
+
     func snapshot() async -> LLDBRegistrySnapshot {
+        if let snapshotGate { await snapshotGate.wait() }
         if !queuedSnapshots.isEmpty {
             return queuedSnapshots.removeFirst()
         }
@@ -39,10 +60,13 @@ private actor MutableLLDBRegistryManager: LLDBRegistryManaging {
     }
 
     func terminateOwnedBackendProcesses(_ entries: [LLDBRegistryEntry]) async -> [Int32] {
+        guard !failTermination else { return [] }
         let processIdentifiers = entries.compactMap(\.processIdentifier).sorted()
         terminatedProcessIdentifiers.append(contentsOf: processIdentifiers)
         return processIdentifiers
     }
+
+    func setTerminationFailure(_ fails: Bool) { failTermination = fails }
 
     func setSnapshot(_ snapshot: LLDBRegistrySnapshot) {
         currentSnapshot = snapshot
@@ -60,6 +84,8 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
     private var sessions: [String]
     private let toolNames: [String]
     private let adapterPID: Int32?
+    private let failsStarting: Bool
+    private let capturedBackends: [LLDBRegistryEntry]
     private let failsListingTools: Bool
     private let failsCreatingSession: Bool
     private let commandResult: LLDBToolResponse?
@@ -73,6 +99,8 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
         toolNames: [String] = ["session_create", "command", "sessions_list", "session_close"],
         adapterPID: Int32? = 699,
         failsListingTools: Bool = false,
+        failsStarting: Bool = false,
+        capturedBackends: [LLDBRegistryEntry] = [],
         failsCreatingSession: Bool = false,
         commandResult: LLDBToolResponse? = nil,
         onCreate: (@Sendable () async -> Void)? = nil,
@@ -82,6 +110,8 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
         self.toolNames = toolNames
         self.adapterPID = adapterPID
         self.failsListingTools = failsListingTools
+        self.failsStarting = failsStarting
+        self.capturedBackends = capturedBackends
         self.failsCreatingSession = failsCreatingSession
         self.commandResult = commandResult
         self.onCreate = onCreate
@@ -91,7 +121,13 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
     func start() async throws {
         running = true
         startCount += 1
+        if failsStarting {
+            running = false
+            throw BridgeError.internalError("Fixture handshake failure")
+        }
     }
+
+    func capturedBackendEntries() async -> [LLDBRegistryEntry] { capturedBackends }
 
     func stop() async {
         await suspendIfNeeded("stop")
@@ -109,6 +145,7 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
     func processIdentifier() async -> Int32? { running ? adapterPID : nil }
 
     func listTools() async throws -> [Tool] {
+        await suspendIfNeeded("tools")
         if failsListingTools {
             throw BridgeError.internalError("Fixture capability failure")
         }
@@ -176,6 +213,44 @@ private actor FakeLLDBMCPClient: LLDBMCPClient {
 
 @Suite("LLDB Session Controller Tests")
 struct LLDBSessionControllerTests {
+    @Test("Hung LLDB operations time out and release the adapter", arguments: ["tool", "list", "read", "tools"])
+    func hungOperationsReleaseAdapter(operation: String) async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let client = FakeLLDBMCPClient()
+        let controller = LLDBSessionController(
+            runtimeResolver: StaticLLDBRuntimeResolver(runtime: fixture.runtime),
+            registryManager: MutableLLDBRegistryManager(),
+            operationTimeoutMs: 50,
+            clientFactory: { _ in client }
+        )
+        if operation != "tools" {
+            _ = await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil)
+        }
+        await client.hold(operation)
+        let call = Task {
+            switch operation {
+            case "list": _ = await controller.listResources()
+            case "read": _ = await controller.routeResourceRead(prefixedURI: "lldb__lldb://debugger/1")
+            default: _ = await controller.routeToolCall(toolName: "lldb__command", args: ["command": "bt"])
+            }
+        }
+        try await waitUntil { await client.isSuspended() }
+        // 非协作式下游仍挂起时，超时必须能关闭适配器。
+        do {
+            try await waitUntil { await client.counts().stops == 1 }
+        } catch {
+            await client.resume()
+            await call.value
+            await controller.shutdown()
+            throw error
+        }
+        await call.value
+        await client.resume()
+        await controller.shutdown()
+        #expect(await client.counts().stops == 1)
+    }
+
     @Test("Idle adapters are reclaimed even with owned sessions and restart on demand")
     func idleReclaimsAndRestarts() async throws {
         let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
@@ -308,6 +383,166 @@ struct LLDBSessionControllerTests {
         #expect(result?.data?.isError == fails)
         await controller.shutdown()
         #expect(await registry.terminatedProcesses() == [700])
+    }
+
+    @Test("Timeout cleanup cannot race an already preparing request into a new adapter")
+    func cleanupBlocksInFlightPreparation() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let stopGate = LLDBTestGate()
+        let snapshotGate = LLDBTestGate()
+        let registry = MutableLLDBRegistryManager()
+        let client = FakeLLDBMCPClient(onStop: { await stopGate.wait() })
+        let controller = LLDBSessionController(
+            runtimeResolver: StaticLLDBRuntimeResolver(runtime: fixture.runtime),
+            registryManager: registry, operationTimeoutMs: 200,
+            clientFactory: { _ in client }
+        )
+        _ = await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil)
+        await client.hold("tool")
+        let timedOut = Task { await controller.routeToolCall(toolName: "lldb__command", args: nil) }
+        try await waitUntil { await client.isSuspended() }
+        await registry.setSnapshotGate(snapshotGate)
+        let preparing = Task { await controller.listResources() }
+        try await waitUntil { await snapshotGate.isWaiting() }
+        try await waitUntil { await stopGate.isWaiting() }
+        await snapshotGate.open()
+        // 旧实现会在这里重入 transition，并卡在第二次 stop；有界等待直接检测该竞态。
+        do {
+            _ = try await asyncWithTimeout(1000) { await preparing.value }
+        } catch {
+            await stopGate.open()
+            await client.resume()
+            _ = await timedOut.value
+            _ = await preparing.value
+            await controller.shutdown()
+            throw error
+        }
+        #expect(await client.counts().starts == 1)
+        await stopGate.open()
+        _ = await timedOut.value
+        await client.resume()
+        await controller.shutdown()
+        #expect(await client.counts() == (starts: 1, stops: 1))
+    }
+
+    @Test("Refresh reports failure when session discovery times out and closes its adapter")
+    func refreshDoesNotReportClosedAdapterAsReady() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let client = FakeLLDBMCPClient()
+        await client.hold("tool")
+        let controller = LLDBSessionController(
+            runtimeResolver: StaticLLDBRuntimeResolver(runtime: fixture.runtime),
+            registryManager: MutableLLDBRegistryManager(), operationTimeoutMs: 50,
+            clientFactory: { _ in client }
+        )
+        let result = await controller.routeToolCall(toolName: "lldb_refresh_sessions", args: nil)
+        #expect(result?.data?.isError == true)
+        #expect(await client.counts().stops == 1)
+        await client.resume()
+        await controller.shutdown()
+    }
+
+    @Test("LLDB tools honor their explicit timeout override")
+    func explicitToolTimeoutIsHonored() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let client = FakeLLDBMCPClient()
+        let controller = LLDBSessionController(
+            runtimeResolver: StaticLLDBRuntimeResolver(runtime: fixture.runtime),
+            registryManager: MutableLLDBRegistryManager(), operationTimeoutMs: 50,
+            toolTimeouts: ["lldb__command": 1000], clientFactory: { _ in client }
+        )
+        _ = await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil)
+        await client.hold("tool")
+        let call = Task { await controller.routeToolCall(toolName: "lldb__command", args: nil) }
+        try await waitUntil { await client.isSuspended() }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await client.counts().stops == 0)
+        await client.resume()
+        let result = await call.value
+        #expect(result?.data?.isError == false)
+        await controller.shutdown()
+    }
+
+    @Test("Stopping the concrete client during handshake leaves no late adapter")
+    func stopDuringConcreteHandshake() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let registry = MutableLLDBRegistryManager()
+        let manager = StdioClientManager(configs: [
+            ServerConfig(name: "lldb", command: "/bin/sleep", args: ["30"])
+        ])
+        let client = StdioLLDBMCPClient(runtime: fixture.runtime, registryManager: registry, manager: manager)
+        let starting = Task { try await client.start() }
+        try await waitUntil { await client.processIdentifier() != nil }
+        let pid = try #require(await client.processIdentifier())
+        let owned = backend(processIdentifier: 700, parent: pid, runtime: fixture.runtime)
+        await registry.setSnapshot(LLDBRegistrySnapshot(entries: [owned]))
+        // 模拟在握手期间捕获后台进程，随后其父进程已经消失。
+        #expect(await client.capturedBackendEntries() == [owned])
+        await registry.setSnapshot(.empty)
+        await client.stop()
+        do {
+            try await starting.value
+            Issue.record("Stopped handshake must not succeed")
+        } catch {
+            #expect(await manager.getActiveServers().isEmpty)
+        }
+        #expect(await client.processIdentifier() == pid)
+        #expect(await client.capturedBackendEntries() == [owned])
+        try await waitUntil { !DefaultLLDBProcessChecker().isProcessRunning(pid) }
+    }
+
+    @Test("Handshake failure retains captured ownership after the adapter exits")
+    func handshakeFailureRetainsOwnedBackends() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let registry = MutableLLDBRegistryManager()
+        let client = FakeLLDBMCPClient(
+            adapterPID: nil, failsStarting: true,
+            capturedBackends: [backend(processIdentifier: 700, parent: 699, runtime: fixture.runtime)]
+        )
+        let controller = makeController(runtime: fixture.runtime, registry: registry, client: client)
+        let result = await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil)
+        #expect(result?.data?.isError == true)
+        #expect(await registry.terminatedProcesses() == [700])
+        await controller.shutdown()
+    }
+
+    @Test("Failed backend cleanup survives adapter release and is retried")
+    func failedBackendCleanupIsRetried() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let registry = MutableLLDBRegistryManager()
+        let client = FakeLLDBMCPClient(
+            capturedBackends: [backend(processIdentifier: 700, parent: 699, runtime: fixture.runtime)]
+        )
+        let controller = makeController(runtime: fixture.runtime, registry: registry, client: client)
+        _ = await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil)
+        await registry.setTerminationFailure(true)
+        await controller.shutdown()
+        #expect(await registry.terminatedProcesses().isEmpty)
+        await registry.setTerminationFailure(false)
+        await controller.shutdown()
+        #expect(await registry.terminatedProcesses() == [700])
+    }
+
+    @Test("Shutdown cancels a hung initialization without waiting for the operation deadline")
+    func shutdownCancelsHungInitialization() async throws {
+        let fixture = try makeRuntime(version: "27.0", includesLLDBMCP: true)
+        defer { try? FileManager.default.removeItem(at: fixture.rootURL) }
+        let client = FakeLLDBMCPClient()
+        await client.hold("tools")
+        let controller = makeController(runtime: fixture.runtime, client: client)
+        let call = Task { await controller.routeToolCall(toolName: "lldb__sessions_list", args: nil) }
+        try await waitUntil { await client.isSuspended() }
+        await controller.shutdown()
+        #expect(await client.counts().stops == 1)
+        await client.resume()
+        _ = await call.value
+        await controller.shutdown()
     }
 
     private func waitUntil(_ condition: () async -> Bool) async throws {

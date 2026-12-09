@@ -19,17 +19,26 @@ actor LLDBSessionController {
     private var lastFailure: String?
     private var transitionTask: Task<AdapterTransition, Never>?
     private var appliedTransitionIdentifier: UUID?
+    private let operationTimeoutMs: Int
+    private let initializationTimeoutMs: Int
+    private let toolTimeouts: [String: Int]
     private let idleTimeout: Duration
     private var idleTask: Task<Void, Never>?
     private var idleToken: UUID?
     private var activeOperationCount = 0
     private var cleanupTask: Task<Void, Never>?
+    private var pendingBackendEntries: [Int32: LLDBRegistryEntry] = [:]
+    private var backendCleanupTask: Task<Void, Never>?
+    private var backendCleanupInProgress = false
 
     init(
         developerDirectoryOverride: String? = nil,
         runtimeResolver: any XcodeRuntimeResolving = DefaultXcodeRuntimeResolver(),
         registryManager: any LLDBRegistryManaging = DefaultLLDBRegistryManager(),
         idleTimeout: Duration = .seconds(30 * 60),
+        operationTimeoutMs: Int = 600_000,
+        initializationTimeoutMs: Int? = nil,
+        toolTimeouts: [String: Int] = [:],
         clientFactory: @escaping LLDBMCPClientFactory = { runtime in
             StdioLLDBMCPClient(runtime: runtime)
         }
@@ -37,6 +46,9 @@ actor LLDBSessionController {
         self.developerDirectoryOverride = developerDirectoryOverride
         self.runtimeResolver = runtimeResolver
         self.registryManager = registryManager
+        self.operationTimeoutMs = operationTimeoutMs
+        self.initializationTimeoutMs = initializationTimeoutMs ?? operationTimeoutMs
+        self.toolTimeouts = toolTimeouts
         self.idleTimeout = idleTimeout
         self.clientFactory = clientFactory
     }
@@ -82,6 +94,7 @@ actor LLDBSessionController {
                 client: readyClient,
                 downstreamName: actualDownstreamName,
                 semanticName: downstreamName,
+                timeoutMs: toolTimeouts[toolName],
                 args: args,
                 warning: warning
             ))
@@ -104,7 +117,7 @@ actor LLDBSessionController {
         guard case .ready(let readyClient, _) = preparation else { return [] }
 
         do {
-            let resources = try await readyClient.listResources()
+            let resources = try await performOperation(using: readyClient) { try await readyClient.listResources() }
             return resources.map { resource in
                 Resource(
                     name: resource.name,
@@ -143,7 +156,7 @@ actor LLDBSessionController {
         switch preparation {
         case .ready(let readyClient, _):
             do {
-                let contents = try await readyClient.readResource(uri: originalURI)
+                let contents = try await performOperation(using: readyClient) { try await readyClient.readResource(uri: originalURI) }
                 return .success(ResourceReadResult(contents: contents))
             } catch {
                 return .failure(
@@ -214,25 +227,88 @@ actor LLDBSessionController {
 
     private func releaseResources() async {
         if let transitionTask {
+            transitionTask.cancel()
             let transition = await transitionTask.value
             apply(transition)
         }
         self.transitionTask = nil
 
-        if let client {
-            await client.stop()
-        }
-        _ = await registryManager.terminateOwnedBackendProcesses(
-            Array(ownedBackendEntries.values)
-        )
-        _ = await registryManager.quarantineConfirmedStaleEntries()
-        self.client = nil
+        // 先移出当前状态，再异步释放；其他已在途的操作不能让旧清理擦掉新实例。
+        let releasedClient = client
+        var releasedBackends = Array(ownedBackendEntries.values)
+        client = nil
         runtime = nil
         availableToolNames.removeAll()
         registrySnapshot = .empty
         ownedSessionURIs.removeAll()
         ownedBackendEntries.removeAll()
         untrackedOwnedSessionCount = 0
+        if let releasedClient {
+            releasedBackends += await releasedClient.capturedBackendEntries()
+            await releasedClient.stop()
+            releasedBackends += await releasedClient.capturedBackendEntries()
+        }
+        await retireBackends(releasedBackends)
+        _ = await registryManager.quarantineConfirmedStaleEntries()
+    }
+
+    private func rememberBackends(_ entries: [LLDBRegistryEntry]) {
+        for entry in entries {
+            if let pid = entry.processIdentifier { ownedBackendEntries[pid] = entry }
+        }
+    }
+
+    /// 只有确认退出的后台进程才移除归属；失败记录跨适配器重建保留并重试。
+    private func retireBackends(_ entries: [LLDBRegistryEntry]) async {
+        for entry in entries {
+            if let pid = entry.processIdentifier { pendingBackendEntries[pid] = entry }
+        }
+        await retryBackendCleanup()
+        guard !pendingBackendEntries.isEmpty, backendCleanupTask == nil else { return }
+        // 会话已关闭时仍保留清理责任，不依赖下一个客户端请求触发。
+        backendCleanupTask = Task {
+            while !self.pendingBackendEntries.isEmpty {
+                do { try await Task.sleep(for: .seconds(30)) } catch { break }
+                await self.retryBackendCleanup()
+            }
+            self.backendCleanupTask = nil
+        }
+    }
+
+    private func retryBackendCleanup() async {
+        guard !backendCleanupInProgress else { return }
+        backendCleanupInProgress = true
+        defer { backendCleanupInProgress = false }
+        let pending = pendingBackendEntries
+        guard !pending.isEmpty else { return }
+        let terminated = await registryManager.terminateOwnedBackendProcesses(Array(pending.values))
+        for pid in terminated where pendingBackendEntries[pid] == pending[pid] {
+            pendingBackendEntries.removeValue(forKey: pid)
+        }
+        if !pendingBackendEntries.isEmpty {
+            logger.warning("LLDB backend cleanup remains pending", metadata: [
+                "processIDs": pendingBackendEntries.keys.sorted().map(String.init).joined(separator: ",")
+            ])
+        }
+    }
+
+    /// 超时不能只结束 HTTP 等待；必须断开此会话的下游，释放其挂起请求。
+    private func performOperation<T: Sendable>(
+        using operationClient: any LLDBMCPClient,
+        timeoutMs: Int? = nil,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await asyncWithTimeout(timeoutMs ?? operationTimeoutMs, operation: operation)
+        } catch {
+            if error is AsyncTimeoutError || error is CancellationError {
+                // 迟到的旧请求不能关闭已重建的适配器。
+                if client === operationClient {
+                    await shutdown()
+                }
+            }
+            throw error
+        }
     }
 
     // MARK: - Refresh
@@ -259,10 +335,10 @@ actor LLDBSessionController {
                 ))
             }
             if let client {
+                rememberBackends(await client.capturedBackendEntries())
                 await client.stop()
-                _ = await registryManager.terminateOwnedBackendProcesses(
-                    Array(ownedBackendEntries.values)
-                )
+                rememberBackends(await client.capturedBackendEntries())
+                await retireBackends(Array(ownedBackendEntries.values))
                 _ = await registryManager.quarantineConfirmedStaleEntries()
                 self.client = nil
                 runtime = nil
@@ -305,8 +381,15 @@ actor LLDBSessionController {
             let destroyedOwnedSessionCount = force ? ownedSessionCount : 0
             let transition = await transition(to: selectedRuntime)
             switch transition {
-            case .ready(_, let readyRuntime, let snapshot, _, _, let quarantinedEntries, _):
+            case .ready(let readyClient, let readyRuntime, let snapshot, _, _, let quarantinedEntries, _):
                 let sessions = await listSessionsForReport()
+                guard client === readyClient else {
+                    return errorToolResult(
+                        action: "failed", reason: "lldb_adapter_unavailable",
+                        message: "LLDB adapter was closed while querying sessions. Retry the refresh.",
+                        context: LLDBSupportContext.runtime(readyRuntime, reason: "lldb_adapter_unavailable")
+                    )
+                }
                 let action: String
                 if !quarantinedEntries.isEmpty || previousFailure != nil {
                     action = "recovered"
@@ -367,10 +450,10 @@ actor LLDBSessionController {
                 )
             }
             if let client {
+                rememberBackends(await client.capturedBackendEntries())
                 await client.stop()
-                _ = await registryManager.terminateOwnedBackendProcesses(
-                    Array(ownedBackendEntries.values)
-                )
+                rememberBackends(await client.capturedBackendEntries())
+                await retireBackends(Array(ownedBackendEntries.values))
                 _ = await registryManager.quarantineConfirmedStaleEntries()
                 self.client = nil
                 runtime = nil
@@ -459,6 +542,15 @@ actor LLDBSessionController {
     // MARK: - Adapter Transition
 
     private func transition(to selectedRuntime: XcodeRuntime) async -> AdapterTransition {
+        // beginOperation 之后的 await 也可能与清理交错；已在途的准备请求必须重试。
+        guard cleanupTask == nil else {
+            return .failed(
+                selectedRuntime,
+                LLDBSupportContext.runtime(selectedRuntime, reason: "lldb_adapter_cleaning_up"),
+                "LLDB adapter cleanup is in progress. Retry after cleanup completes.",
+                [], UUID()
+            )
+        }
         if let transitionTask {
             let transition = await transitionTask.value
             apply(transition)
@@ -476,25 +568,30 @@ actor LLDBSessionController {
 
         let registryManager = self.registryManager
         let clientFactory = self.clientFactory
+        let initializationTimeoutMs = self.initializationTimeoutMs
         let task = Task<AdapterTransition, Never> {
+            var previousBackends = previousOwnedBackendEntries
             if let previousClient {
+                previousBackends += await previousClient.capturedBackendEntries()
                 await previousClient.stop()
+                previousBackends += await previousClient.capturedBackendEntries()
             }
-            _ = await registryManager.terminateOwnedBackendProcesses(
-                previousOwnedBackendEntries
-            )
+            await self.retireBackends(previousBackends)
 
             let quarantinedEntries = await registryManager.quarantineConfirmedStaleEntries()
             let snapshotBeforeStart = await registryManager.snapshot()
             let nextClient = clientFactory(selectedRuntime)
             do {
-                try await nextClient.start()
+                try await asyncWithTimeout(initializationTimeoutMs) { try await nextClient.start() }
+                try Task.checkCancellation()
                 let adapterPID = await nextClient.processIdentifier()
-                let tools = try await nextClient.listTools()
+                let tools = try await asyncWithTimeout(initializationTimeoutMs) { try await nextClient.listTools() }
+                try Task.checkCancellation()
                 let snapshot = await registryManager.snapshot()
                 let ownedBackends = snapshot.backendsSpawnedByMultiplexer(
                     since: snapshotBeforeStart
                 ).filter { $0.parentProcessIdentifier == adapterPID && adapterPID != nil }
+                    + (await nextClient.capturedBackendEntries())
                 return .ready(
                     nextClient,
                     selectedRuntime,
@@ -511,8 +608,9 @@ actor LLDBSessionController {
                 let ownedBackends = snapshotAfterFailure.backendsSpawnedByMultiplexer(
                     since: snapshotBeforeStart
                 ).filter { $0.parentProcessIdentifier == adapterPID && adapterPID != nil }
+                let capturedBackends = await nextClient.capturedBackendEntries()
                 await nextClient.stop()
-                _ = await registryManager.terminateOwnedBackendProcesses(ownedBackends)
+                await self.retireBackends(ownedBackends + capturedBackends + (await nextClient.capturedBackendEntries()))
                 let context = LLDBSupportContext.runtime(
                     selectedRuntime,
                     reason: "lldb_adapter_start_failed"
@@ -554,11 +652,8 @@ actor LLDBSessionController {
             runtime = readyRuntime
             registrySnapshot = snapshot
             availableToolNames = toolNames
-            ownedBackendEntries = Dictionary(
-                uniqueKeysWithValues: ownedBackends.compactMap { entry in
-                    entry.processIdentifier.map { ($0, entry) }
-                }
-            )
+            ownedBackendEntries.removeAll()
+            rememberBackends(ownedBackends)
             ownedSessionURIs.removeAll()
             untrackedOwnedSessionCount = 0
             generation += 1
@@ -581,6 +676,7 @@ actor LLDBSessionController {
         client: any LLDBMCPClient,
         downstreamName: String,
         semanticName: String,
+        timeoutMs: Int?,
         args: [String: Value]?,
         warning: String?
     ) async -> ToolCallResult {
@@ -589,7 +685,7 @@ actor LLDBSessionController {
             : nil
         let adapterPID = await client.processIdentifier()
         do {
-            var result = try await client.callTool(name: downstreamName, arguments: args)
+            var result = try await performOperation(using: client, timeoutMs: timeoutMs) { try await client.callTool(name: downstreamName, arguments: args) }
             await recordOwnedBackends(since: snapshotBeforeCall, adapterPID: adapterPID)
 
             if result.isError != true {
@@ -667,7 +763,7 @@ actor LLDBSessionController {
             return []
         }
         do {
-            let result = try await client.callTool(name: downstreamName, arguments: nil)
+            let result = try await performOperation(using: client) { try await client.callTool(name: downstreamName, arguments: nil) }
             return LLDBToolCatalog.sessionURIs(from: result.content)
         } catch {
             logger.warning("Unable to list LLDB sessions after refresh", metadata: [

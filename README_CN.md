@@ -52,6 +52,12 @@ xcrun mcp-server status
 - **macOS 状态栏应用** — 可视化服务状态，一键启停
 - **真机解锁提醒** — `RunAllTests` / `RunSomeTests` / `RunProject` 目标为真机时，等构建完成（DerivedData 出现新的构建日志）后再通过 `devicectl` 轮询锁屏状态；设备持续锁定 30 秒后，状态栏应用在每块屏幕上持续显示仿 Apple Intelligence 的边缘流光和抖动提示，直到解锁或调用结束、被取消
 
+### LLDB 回收
+
+在提供 `lldb-mcp` 的 Xcode 版本上，每个 HTTP 会话拥有独立的 LLDB 适配器，空闲 30 分钟后回收。LLDB 调用默认保留原有最长请求预算（`bridge.timeout` 与 `bridge.toolTimeouts` 中的最大值，单位毫秒），可通过 `bridge.toolTimeouts["lldb__command"]` 等 LLDB 工具名覆盖单次调用超时。初始化使用 `bridge.capabilityTimeout`。调用超时或取消时关闭该会话的适配器，可能结束由它创建的调试会话，后续调用会重新启动适配器。关闭会话也会取消尚未完成的适配器初始化。
+
+启动阶段在 MCP 握手完成前采集后台进程归属。清理时确认进程退出，失败记录保留在内存中，并在服务运行期间每 30 秒重试。只处理已确认归属的进程，使用采集的进程启动时间检查 PID 复用。归属记录不跨服务重启持久化，也不会自动终止无关或历史遗留且归属不明的 LLDB 进程。
+
 ## 系统要求
 
 - macOS 15.0+

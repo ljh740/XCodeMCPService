@@ -9,6 +9,35 @@ struct StdioClientManagerTests {
         ServerConfig(name: name, command: command)
     }
 
+    @Test("Handshake EOF fails promptly and exposes the PID before failure cleanup")
+    func handshakeEOFRetainsLaunchIdentity() async throws {
+        actor Observation {
+            var startedPID: Int32?
+            var failedPID: Int32?
+            func started(_ pid: Int32) { startedPID = pid }
+            func failed(_ pid: Int32) { failedPID = pid }
+        }
+        let observation = Observation()
+        let manager = StdioClientManager(configs: [
+            ServerConfig(name: "eof", command: "/bin/sh", args: ["-c", "exit 0"])
+        ])
+        let start = ContinuousClock.now
+        do {
+            try await manager.startServer(
+                name: "eof",
+                onProcessStarted: { await observation.started($0) },
+                beforeConnectionFailure: { await observation.failed($0) }
+            )
+            Issue.record("An exited server must fail its handshake")
+        } catch {
+            #expect(ContinuousClock.now - start < .seconds(5))
+        }
+        let pid = await observation.startedPID
+        #expect(pid != nil)
+        #expect(await observation.failedPID == pid)
+        #expect(await manager.getActiveServers().isEmpty)
+    }
+
     // MARK: - Init & Query
 
     @Test("Init with empty configs")
