@@ -123,7 +123,7 @@ public actor StdioClientManager: StdioClientManaging {
         launchMetadata["command"] = resolvedLaunch.command
         logger.info("Server '\(name)' process started", metadata: launchMetadata)
 
-        let client = Client(name: "mcp-forward", version: "1.0.15")
+        let client = Client(name: "mcp-forward", version: "1.0.16")
 
         // PipeTransport: 从子进程 stdout 读取，写入子进程 stdin
         let transport = PipeTransport(
