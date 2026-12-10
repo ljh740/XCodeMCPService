@@ -241,18 +241,16 @@ public actor ProcessLifecycleManager: RuntimeHealthReporting {
             "operation": operation,
             "generation": "\(currentGeneration ?? 0)",
             "consecutiveFailures": "\(failures)",
-            "threshold": "\(policy.hangThreshold)",
         ])
         callbacks.onHealthCheckFailed?(serverName, failures)
 
-        guard failures >= policy.hangThreshold else { return }
-
-        logger.error("Request timeouts reached hang threshold, triggering reconnection", metadata: [
+        // 业务请求已耗尽自身工具预算；ping 成功无法证明工具分发仍可用。
+        // 立即恢复本代连接，后续同代超时由 generation 校验去重。
+        logger.error("Request timed out, triggering reconnection", metadata: [
             "server": serverName,
             "operation": operation,
             "generation": "\(currentGeneration ?? 0)",
             "consecutiveFailures": "\(failures)",
-            "threshold": "\(policy.hangThreshold)",
         ])
         callbacks.onHangDetected?(serverName)
         await reconnectHungServer(serverName: serverName)
@@ -515,6 +513,8 @@ public actor ProcessLifecycleManager: RuntimeHealthReporting {
             guard !disposed, monitoredServers.contains(serverName) else { return }
             guard processStates[serverName]?.isRestarting != true else { continue }
 
+            // 旧连接的 ping 结果不能清除重建中或新一代连接的健康状态。
+            let pingGeneration = processStates[serverName]?.requestGeneration
             // Ping with timeout
             do {
                 try await asyncWithTimeout(policy.hangTimeoutMs) {
@@ -523,6 +523,11 @@ public actor ProcessLifecycleManager: RuntimeHealthReporting {
 
                 // Revalidate after await (ping/timeout is cross-actor)
                 guard !disposed, monitoredServers.contains(serverName) else { return }
+
+                guard !Task.isCancelled,
+                    processStates[serverName]?.isRestarting != true,
+                    processStates[serverName]?.requestGeneration == pingGeneration
+                else { continue }
 
                 // Success: reset failure count, update timestamp
                 processStates[serverName]?.consecutiveHealthFailures = 0
@@ -539,6 +544,7 @@ public actor ProcessLifecycleManager: RuntimeHealthReporting {
                 }
             } catch is AsyncTimeoutError {
                 // Timeout: server is unresponsive (hung)
+                guard !Task.isCancelled, processStates[serverName]?.requestGeneration == pingGeneration else { return }
                 guard !disposed, monitoredServers.contains(serverName) else { return }
                 guard processStates[serverName]?.isRestarting != true else { return }
 
@@ -565,6 +571,7 @@ public actor ProcessLifecycleManager: RuntimeHealthReporting {
                 }
             } catch {
                 // Non-timeout error (e.g. transport failure, broken pipe).
+                guard !Task.isCancelled, processStates[serverName]?.requestGeneration == pingGeneration else { return }
                 guard !disposed, monitoredServers.contains(serverName) else { return }
                 guard processStates[serverName]?.isRestarting != true else { return }
 

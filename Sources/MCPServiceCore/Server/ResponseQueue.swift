@@ -3,7 +3,9 @@ import MCP
 
 actor ResponseQueue {
     private struct WaiterEntry {
+        let token: UUID
         let continuation: CheckedContinuation<Data, Error>
+        let timeoutTask: Task<Void, Never>
     }
 
     private let logger: BridgeLogger
@@ -58,6 +60,7 @@ actor ResponseQueue {
     }
 
     func waitForResponse(id: JSONRPCID, timeoutMs: Int) async throws -> Data {
+        try Task.checkCancellation()
         if let buffered = takeBufferedResponse(id: id) {
             return buffered
         }
@@ -73,17 +76,30 @@ actor ResponseQueue {
             throw BridgeError.invalidRequest("Duplicate in-flight request id: \(id.logValue)")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            waiters[id] = WaiterEntry(continuation: continuation)
-            Task {
-                try? await Task.sleep(for: .milliseconds(timeoutMs))
-                self.timeoutWaiter(id: id, timeoutMs: timeoutMs)
+        let token = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeoutTask = Task {
+                    do { try await Task.sleep(for: .milliseconds(timeoutMs)) }
+                    catch { return }
+                    self.timeoutWaiter(id: id, token: token, timeoutMs: timeoutMs)
+                }
+                waiters[id] = WaiterEntry(token: token, continuation: continuation, timeoutTask: timeoutTask)
             }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id, token: token) }
         }
     }
 
-    private func timeoutWaiter(id: JSONRPCID, timeoutMs: Int) {
-        guard let entry = waiters.removeValue(forKey: id) else {
+    private func cancelWaiter(id: JSONRPCID, token: UUID) {
+        guard waiters[id]?.token == token, let entry = waiters.removeValue(forKey: id) else { return }
+        entry.timeoutTask.cancel()
+        rememberAbandonedResponseID(id)
+        entry.continuation.resume(throwing: CancellationError())
+    }
+
+    private func timeoutWaiter(id: JSONRPCID, token: UUID, timeoutMs: Int) {
+        guard waiters[id]?.token == token, let entry = waiters.removeValue(forKey: id) else {
             return
         }
         rememberAbandonedResponseID(id)
@@ -109,6 +125,7 @@ actor ResponseQueue {
         }
 
         if let entry = waiters.removeValue(forKey: responseID) {
+            entry.timeoutTask.cancel()
             entry.continuation.resume(returning: data)
             return
         }
@@ -174,6 +191,7 @@ actor ResponseQueue {
         let pending = waiters
         waiters.removeAll()
         for entry in pending.values {
+            entry.timeoutTask.cancel()
             entry.continuation.resume(throwing: error)
         }
     }

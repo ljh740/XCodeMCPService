@@ -210,7 +210,14 @@ public actor HTTPServer {
                 body: parsed.body,
                 clientIP: clientIP
             )
-            let response = await routeRequest(request)
+            let routeTask = Task { await self.routeRequest(request) }
+            // Body 已完整接收，本服务每个连接只处理一个请求。继续读以感知远端断开。
+            TCPConnectionHelper.watchDisconnect(on: connection) { routeTask.cancel() }
+            let response = await routeTask.value
+            guard !routeTask.isCancelled else {
+                connection.cancel()
+                return
+            }
 
             let elapsed = ContinuousClock.now - requestStart
             logger.info("Request completed", metadata: [

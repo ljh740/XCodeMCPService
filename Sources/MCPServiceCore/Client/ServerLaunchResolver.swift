@@ -57,14 +57,17 @@ public protocol ServerLaunchResolving: Sendable {
 public struct DefaultServerLaunchResolver: ServerLaunchResolving, Sendable {
     private let xcodeRuntimeResolver: any XcodeRuntimeResolving
     private let xcodeMCPServerStatusProvider: any XcodeMCPServerStatusProviding
+    private let xcodeServiceProcessProvider: any XcodeServiceProcessProviding
     private let logger = bridgeLogger.child(label: "server-launch-resolver")
 
     public init(
         xcodeRuntimeResolver: any XcodeRuntimeResolving = DefaultXcodeRuntimeResolver(),
-        xcodeMCPServerStatusProvider: any XcodeMCPServerStatusProviding = DefaultXcodeMCPServerStatusProvider()
+        xcodeMCPServerStatusProvider: any XcodeMCPServerStatusProviding = DefaultXcodeMCPServerStatusProvider(),
+        xcodeServiceProcessProvider: any XcodeServiceProcessProviding = WorkspaceXcodeServiceProcessProvider()
     ) {
         self.xcodeRuntimeResolver = xcodeRuntimeResolver
         self.xcodeMCPServerStatusProvider = xcodeMCPServerStatusProvider
+        self.xcodeServiceProcessProvider = xcodeServiceProcessProvider
     }
 
     public func resolve(config: ServerConfig, environment: [String: String]) async throws -> ResolvedServerLaunch {
@@ -91,7 +94,7 @@ public struct DefaultServerLaunchResolver: ServerLaunchResolving, Sendable {
         ]
 
         if xcodeTool == .lldbMCP {
-            // MCP_XCODE_PID 仅属于 mcpbridge 的 GUI 连接协议，不能泄漏给 lldb-mcp。
+            // MCP_XCODE_PID 属于 mcpbridge 连接协议，不能泄漏给 lldb-mcp。
             resolvedEnvironment.removeValue(forKey: "MCP_XCODE_PID")
             metadata["xcodeConnection"] = "lldb-mcp"
             return ResolvedServerLaunch(
@@ -115,9 +118,20 @@ public struct DefaultServerLaunchResolver: ServerLaunchResolving, Sendable {
                 metadata["xcodeUnsafeAlwaysAllowAllAgents"] = String(status.unsafeAlwaysAllowAllAgents)
 
                 if status.enabled {
-                    // Xcode 27 headless 模式拥有独立的持久授权模型；不要注入 PID 切回 GUI 单次授权路径。
-                    resolvedEnvironment.removeValue(forKey: "MCP_XCODE_PID")
                     metadata["xcodeConnection"] = "headless-mcp-server"
+                    // 显式绑定当前 Service，避免自动路由尝试回连前台 GUI 而无限等待。
+                    if let pid = await xcodeServiceProcessProvider.processIdentifier(
+                        developerDirectoryURL: runtime.developerDirectoryURL
+                    ), pid > 0 {
+                        resolvedEnvironment["MCP_XCODE_PID"] = String(pid)
+                        metadata["xcodePID"] = String(pid)
+                    } else {
+                        resolvedEnvironment.removeValue(forKey: "MCP_XCODE_PID")
+                        metadata["xcodeHeadlessFallback"] = "service-pid-unavailable"
+                        logger.warning("Unable to resolve Xcode Service PID; continuing with bridge auto-detection", metadata: [
+                            "xcodePath": runtime.applicationURL.path,
+                        ])
+                    }
                     if status.unsafeAlwaysAllowAllAgents {
                         logger.warning(
                             "Xcode MCP server is allowing all agents without approval",

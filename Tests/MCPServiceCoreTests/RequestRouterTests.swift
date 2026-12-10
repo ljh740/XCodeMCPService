@@ -50,7 +50,8 @@ struct RequestRouterTests {
     private func makeToolClient(
         tools: [ToolFixture] = [ToolFixture(name: "slow_tool", response: "done")],
         listDelayMs: Int = 0,
-        responseDelayMs: Int = 0
+        responseDelayMs: Int = 0,
+        onCall: @escaping @Sendable (CallTool.Parameters) async -> Void = { _ in }
     ) async throws -> (client: Client, server: Server) {
         let listedTools = tools.map { tool in
             Tool(
@@ -76,6 +77,7 @@ struct RequestRouterTests {
             return ListTools.Result(tools: listedTools, nextCursor: nil)
         }
         await server.withMethodHandler(CallTool.self) { params in
+            await onCall(params)
             let fixture = tools.first(where: { $0.name == params.name })
             let delayMs = max(responseDelayMs, fixture?.delayMs ?? 0)
             if delayMs > 0 {
@@ -89,6 +91,87 @@ struct RequestRouterTests {
         let client = Client(name: "TestClient", version: "1.0")
         _ = try await client.connect(transport: clientTransport)
         return (client, server)
+    }
+
+    @Test("Short queries have a cap while explicit overrides and long operations keep their budgets")
+    func queryBudgets() async {
+        let mock = MockStdioClientManager()
+        let router = RequestRouter(clientManager: mock, aggregator: CapabilityAggregator(clientManager: mock), timeout: 600_000)
+        #expect(await router.toolTimeout(serverName: "xcode-tools", originalName: "XcodeListWorkspaces") == 30_000)
+        #expect(await router.toolTimeout(serverName: "xcode-tools", originalName: "BuildProject") == 2_400_000)
+        #expect(await router.toolTimeout(serverName: "other", originalName: "XcodeListWorkspaces") == 600_000)
+        let custom = RequestRouter(clientManager: mock, aggregator: CapabilityAggregator(clientManager: mock), timeout: 600_000,
+            toolTimeouts: ["xcode-tools__XcodeListWorkspaces": 90_000])
+        #expect(await custom.toolTimeout(serverName: "xcode-tools", originalName: "XcodeListWorkspaces") == 90_000)
+    }
+
+    actor CallRecorder {
+        var calls: [CallTool.Parameters] = []
+        func record(_ call: CallTool.Parameters) { calls.append(call) }
+    }
+
+    @Test("Workspace paths are resolved before both device lookup and forwarding", arguments: [false, true])
+    func workspacePathResolution(jsonWrapped: Bool) async throws {
+        let calls = CallRecorder()
+        let health = TimeoutReportProbe(generation: 1)
+        let plain = "* workspaceIdentifier: workspace-A, workspacePath: /tmp/My App.xcworkspace"
+        let workspaceResponse = jsonWrapped
+            ? String(decoding: try JSONEncoder().encode(["message": plain + "\n"]), as: UTF8.self)
+            : plain
+        let mock = MockStdioClientManager()
+        let (client, server) = try await makeToolClient(tools: [
+            ToolFixture(name: "XcodeListWorkspaces", response: workspaceResponse),
+            ToolFixture(name: "XcodeListRunDestinations", response: "{}"),
+            ToolFixture(name: "RunProject", response: "ok"),
+        ], onCall: { await calls.record($0) })
+        await mock.setConfiguredServers(["xcode-tools"])
+        await mock.addActiveServer("xcode-tools")
+        await mock.setClient(client, forServer: "xcode-tools")
+        let aggregator = CapabilityAggregator(clientManager: mock)
+        await aggregator.refresh()
+        let router = RequestRouter(clientManager: mock, aggregator: aggregator, runtimeHealthReporter: health)
+        let monitor = DeviceLockMonitor(provider: ScriptedLockStateProvider([])) { _ in }
+        await router.setDeviceLockMonitor(monitor)
+        let result = await router.routeToolCall(toolName: "RunProject", args: ["workspaceIdentifier": .string("/tmp/My App.xcworkspace")])
+        #expect(result.success)
+        let recorded = await calls.calls
+        #expect(recorded.map(\.name) == ["XcodeListWorkspaces", "XcodeListRunDestinations", "RunProject"])
+        #expect(recorded.dropFirst().allSatisfy { $0.arguments?["workspaceIdentifier"]?.stringValue == "workspace-A" })
+        let failed = await router.routeToolCall(toolName: "RunProject", args: ["workspaceIdentifier": .string("/tmp/missing.xcworkspace")])
+        #expect(failed.error?.code == ErrorCodes.invalidParams)
+        #expect(await calls.calls.count == 4)
+        let direct = await router.routeToolCall(toolName: "XcodeListRunDestinations", args: ["workspaceIdentifier": .string("workspace-A")])
+        #expect(direct.success)
+        #expect(await calls.calls.count == 5)
+        #expect(await health.getRecords().isEmpty)
+        await client.disconnect()
+        await server.stop()
+    }
+
+    @Test("Workspace lookup timeout is reported and never forwards the original path")
+    func workspaceLookupTimeout() async throws {
+        let calls = CallRecorder()
+        let health = TimeoutReportProbe(generation: 7)
+        let mock = MockStdioClientManager()
+        let (client, server) = try await makeToolClient(tools: [
+            ToolFixture(name: "XcodeListWorkspaces", response: "", delayMs: 500),
+            ToolFixture(name: "RunProject", response: "must not run"),
+        ], onCall: { await calls.record($0) })
+        await mock.setConfiguredServers(["xcode-tools"])
+        await mock.addActiveServer("xcode-tools")
+        await mock.setClient(client, forServer: "xcode-tools")
+        let aggregator = CapabilityAggregator(clientManager: mock)
+        await aggregator.refresh()
+        let router = RequestRouter(clientManager: mock, aggregator: aggregator,
+            toolTimeouts: ["xcode-tools__XcodeListWorkspaces": 20], runtimeHealthReporter: health)
+        let result = await router.routeToolCall(toolName: "RunProject", args: ["workspaceIdentifier": .string("/tmp/App.xcworkspace")])
+        #expect(result.error?.code == ErrorCodes.timeout)
+        #expect(await calls.calls.map(\.name) == ["XcodeListWorkspaces"])
+        let deadline = ContinuousClock.now + .seconds(1)
+        while await health.getRecords().isEmpty, ContinuousClock.now < deadline { await Task.yield() }
+        #expect(await health.getRecords().first?.generation == 7)
+        await client.disconnect()
+        await server.stop()
     }
 
     // MARK: - Tool Call Tests

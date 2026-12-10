@@ -139,6 +139,16 @@ struct DeviceLockMonitorTests {
         #expect(DeviceRunDestination.workspacePath(identifier: "missing", fromListOutput: two) == nil)
     }
 
+    @Test("Service JSON workspace messages decode escaped paths and newlines")
+    func wrappedWorkspacePaths() {
+        let wrapped = #"{"message":"* workspaceIdentifier: workspace-A, workspacePath: \/tmp\/My App.xcworkspace\n* workspaceIdentifier: workspace-B, workspacePath: \/tmp\/Other.xcworkspace\n"}"#
+        #expect(DeviceRunDestination.workspaceIdentifier(path: "/tmp/My App.xcworkspace", fromListOutput: wrapped) == "workspace-A")
+        #expect(DeviceRunDestination.workspacePath(identifier: "workspace-B", fromListOutput: wrapped) == "/tmp/Other.xcworkspace")
+        #expect(DeviceRunDestination.workspaceIdentifier(path: "/tmp/NotExist.xcworkspace", fromListOutput: wrapped) == nil)
+        #expect(DeviceRunDestination.workspacePath(identifier: nil, fromListOutput: wrapped) == nil)
+        #expect(DeviceRunDestination.workspaceIdentifier(path: "/tmp/My App.xcworkspace", fromListOutput: #"{"message":null}"#) == nil)
+    }
+
     // MARK: - Monitor
 
     @Test("emits locked once, then cleared after unlock")

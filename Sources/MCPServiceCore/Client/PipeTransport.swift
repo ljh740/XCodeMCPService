@@ -214,20 +214,32 @@ public actor PipeTransport: Transport {
 /// 发送时：将 `"id":"UUID-STRING"` 替换为 `"id":N`（递增整数），记录映射。
 /// 接收时：将 `"id":N` 还原为 `"id":"UUID-STRING"`。
 ///
-/// 对于 notification（无 id）和已经是整数 id 的消息，不做任何处理。
+/// 取消通知沿用请求的映射；其他 notification 和整数 id 保持不变。
 final class IDMapper: @unchecked Sendable {
     private var lock = os_unfair_lock()
     private var counter: Int = 0
     private var intToString: [Int: (id: String, createdAt: UInt64)] = [:]
     private let maxSize = 10_000
-    private let ttlNanos: UInt64 = 120_000_000_000 // 120 seconds
 
     /// 发送前：将字符串 id 替换为整数 id
     func rewriteOutgoing(_ data: Data) -> Data {
-        guard var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let stringId = json["id"] as? String else {
-            return data  // 无 id 或已是整数 id，不处理
+        guard var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return data
         }
+        // 取消通知引用请求的 ID，必须沿用已分配的映射，不能生成新 ID。
+        if json["method"] as? String == "notifications/cancelled",
+            var params = json["params"] as? [String: Any],
+            let requestID = params["requestId"] as? String
+        {
+            os_unfair_lock_lock(&lock)
+            let mappedID = intToString.first { $0.value.id == requestID }?.key
+            os_unfair_lock_unlock(&lock)
+            guard let mappedID else { return data }
+            params["requestId"] = mappedID
+            json["params"] = params
+            return (try? JSONSerialization.data(withJSONObject: json)) ?? data
+        }
+        guard let stringId = json["id"] as? String else { return data }
 
         let intId: Int
         os_unfair_lock_lock(&lock)
@@ -253,7 +265,6 @@ final class IDMapper: @unchecked Sendable {
             return data  // 无 id 或已是字符串 id，不处理
         }
 
-        let now = mach_absolute_time()
         os_unfair_lock_lock(&lock)
         let entry = intToString.removeValue(forKey: intId)
         os_unfair_lock_unlock(&lock)
@@ -262,11 +273,7 @@ final class IDMapper: @unchecked Sendable {
             return data  // 未找到映射，可能是服务器主动发送的或已被淘汰
         }
 
-        // TTL 过期检查：超时则丢弃映射，返回原始数据
-        if now - entry.createdAt > ttlNanos {
-            return data
-        }
-
+        // 请求可运行数十分钟；映射保留到响应返回，容量上限负责限制遗留记录。
         json["id"] = entry.id
         guard let rewritten = try? JSONSerialization.data(withJSONObject: json, options: []) else {
             return data

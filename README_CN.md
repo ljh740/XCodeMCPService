@@ -157,7 +157,7 @@ mkdir -p ~/Library/Application\ Support/XCodeMCPService
 
 保存为 `~/Library/Application Support/XCodeMCPService/config.json`。
 
-> 不创建配置文件时，服务会使用内置默认配置（端口 13339，自动启动 `xcrun mcpbridge`）。服务会优先选择当前运行的唯一 Xcode；多实例时优先当前活跃或 `xcode-select` 选中的安装。Xcode 27 的 headless MCP 已启用时，服务优先使用该连接，并刻意不设置 `MCP_XCODE_PID`，让 agent 授权在“重启服务”后继续有效。旧版 Xcode 或未启用 headless 模式的 Xcode 27 才绑定检测到的 GUI 进程。Xcode 启动或退出后，服务会重新解析绑定，只重启 Xcode 或连接方式发生变化的 server，并等待进行中的工具调用（如构建、测试）结束后再切换；状态栏菜单也可单独重启某个 server。可通过 server 的 `env.DEVELOPER_DIR` 或 `env.MCP_XCODE_PID` 显式覆盖，显式覆盖时不会自动切换。首次启动时自动写入默认路径。
+> 不创建配置文件时，服务会使用内置默认配置（端口 13339，自动启动 `xcrun mcpbridge`）。服务会优先选择当前运行的唯一 Xcode；多实例时优先当前活跃或 `xcode-select` 选中的安装。Xcode 27 的 headless MCP 已启用时，每次启动或重建都会按所选安装解析当前 Xcode Service 进程，并将其 PID 注入 `MCP_XCODE_PID`，避免自动路由回连前台 Xcode。不缓存 PID；找不到唯一 Service 进程时记录警告并退回原来的无绑定行为。显式 `env.MCP_XCODE_PID` 优先（应移除临时测试值才能启用自动发现）。该绑定面向 headless 工作区；仅在 GUI 中打开的工作区需显式绑定 GUI。旧版 Xcode 或未启用 headless 模式的 Xcode 27 才绑定检测到的 GUI 进程。Xcode 启动或退出后，服务会重新解析绑定，只重启 Xcode 或连接方式发生变化的 server，并等待进行中的工具调用（如构建、测试）结束后再切换；状态栏菜单也可单独重启某个 server。可通过 server 的 `env.DEVELOPER_DIR` 或 `env.MCP_XCODE_PID` 显式覆盖，显式覆盖时不会自动切换。首次启动时自动写入默认路径。
 
 Xcode 27 的 headless MCP 只需针对当前选中的 Xcode 启用一次：
 
@@ -217,7 +217,9 @@ CONFIG_PATH=/path/to/config.json "$BIN_DIR/XCodeMCPService"
 | `capabilityTimeout` | Int | `15000` | 启动和重连时获取单类 capability 的超时（毫秒） |
 | `logLevel` | String | `"info"` | 日志级别：debug / info / warn / error |
 
-省略 `toolTimeouts` 时启用三项 40 分钟默认值，旧配置文件也适用。显式配置的表替换默认表；`{}` 禁用所有覆盖。即使单服务器客户端使用无前缀工具名，配置键仍须带上配置中的服务器名。其他工具、资源和提示词继续使用 `timeout`。每项覆盖值至少为 1000 毫秒。HTTP 按最长请求超时额外等待 5 秒，以便回传结果。修改配置后需重启服务，并将客户端工具超时设为至少 40 分钟以支持这些长任务。
+省略 `toolTimeouts` 时启用三项 40 分钟默认值，旧配置文件也适用。显式配置的表替换默认表；`{}` 禁用所有覆盖。即使单服务器客户端使用无前缀工具名，配置键仍须带上配置中的服务器名。已知 Xcode 查询（工作区／运行目标／scheme 列表、导航问题、文件读取与搜索、构建／测试结果查询）默认最多 30 秒，显式工具覆盖优先。其他工具、资源和提示词继续使用 `timeout`。每项覆盖值至少为 1000 毫秒。HTTP 按最长请求超时额外等待 5 秒，以便回传结果。业务请求超时会立即重建对应下游连接，即使 ping 仍成功；共用该连接的其他请求可能失败，需要重试。HTTP 断开只取消对应请求。修改配置后需重启服务，并将客户端工具超时设为至少 40 分钟以支持这些长任务。
+
+传入 `workspaceIdentifier` 的路径会在转发和设备检查前通过 `XcodeListWorkspaces` 换算为 ID，同时支持纯文本和 Xcode Service 返回的 JSON `message` 包装。未匹配或匹配不唯一时直接报错，请使用列表返回的 workspace ID。相对路径直接拒绝，不按服务工作目录猜测。
 
 ### ServerConfig
 

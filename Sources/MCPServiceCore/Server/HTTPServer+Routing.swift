@@ -206,6 +206,21 @@ extension HTTPServer {
                 body: responseData
             )
         } catch {
+            // 只取消本次等待的请求，不关闭仍被其他连接使用的 MCP 会话。
+            if error is CancellationError || (error as? BridgeError)?.code == ErrorCodes.timeout {
+                do {
+                    let notification = try JSONSerialization.data(withJSONObject: [
+                        "jsonrpc": "2.0", "method": "notifications/cancelled",
+                        "params": ["requestId": requestID.jsonValue, "reason": "HTTP request ended before response"],
+                    ])
+                    try await session.clientTransport.send(notification)
+                } catch {
+                    logger.warning("Failed to cancel HTTP request", metadata: ["error": "\(error)"])
+                }
+            }
+            if error is CancellationError {
+                return makeAcceptedResponse(sessionId: sessionId)
+            }
             logger.error("Timeout or error waiting for MCP response", metadata: [
                 "sessionId": sessionId,
                 "error": "\(error)",

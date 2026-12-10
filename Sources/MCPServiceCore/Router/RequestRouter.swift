@@ -42,6 +42,13 @@ public actor RequestRouter {
     /// 各服务器进行中的 tool 调用数，Xcode 切换时据此等待长任务结束
     private var inFlightToolCalls: [String: Int] = [:]
 
+    /// 仅对已知短查询设默认上限；显式 toolTimeouts 优先，构建与测试不受影响。
+    static let queryToolNames: Set<String> = [
+        "XcodeListWorkspaces", "XcodeListRunDestinations", "XcodeListSchemes",
+        "XcodeListNavigatorIssues", "XcodeGlob", "XcodeGrep", "XcodeRead", "XcodeLS",
+        "GetBuildLog", "GetTestList", "GetTestResults",
+    ]
+
     // MARK: - Init
 
     public init(
@@ -113,11 +120,58 @@ public actor RequestRouter {
             }
         }
 
-        let lockWatch = await startDeviceLockWatch(
-            originalToolName: resolved.originalName,
-            args: args,
-            client: client
-        )
+        var args = args
+        if resolved.serverName == "xcode-tools",
+            let identifier = args?["workspaceIdentifier"]?.stringValue,
+            identifier.contains("/") || identifier.hasSuffix(".xcworkspace") || identifier.hasSuffix(".xcodeproj")
+        {
+            let generation = await currentHealthGeneration(serverName: resolved.serverName)
+            do {
+                let logger = self.logger
+                let lookupTimeout = toolTimeout(serverName: resolved.serverName, originalName: DeviceRunDestination.listWorkspacesToolName)
+                let result = try await withTimeout(lookupTimeout) {
+                    try await Self.callToolCancellable(
+                        client: client, name: DeviceRunDestination.listWorkspacesToolName, args: [:], logger: logger
+                    )
+                }
+                let text = result.content.compactMap { content -> String? in
+                    guard case .text(let text, _, _) = content else { return nil }
+                    return text
+                }.joined(separator: "\n")
+                guard result.isError != true,
+                    let workspaceID = DeviceRunDestination.workspaceIdentifier(path: identifier, fromListOutput: text)
+                else {
+                    return .failure(code: ErrorCodes.invalidParams,
+                        message: "Cannot resolve workspace path: \(identifier). Use an ID from XcodeListWorkspaces.")
+                }
+                args?["workspaceIdentifier"] = .string(workspaceID)
+            } catch {
+                if error is TimeoutError {
+                    reportTimeout(serverName: resolved.serverName, operation: "tool:XcodeListWorkspaces", generation: generation)
+                }
+                return .failure(code: error is TimeoutError ? ErrorCodes.timeout : ErrorCodes.bridgeError,
+                    message: "Cannot resolve workspace path: \(error). Request was not forwarded.")
+            }
+        }
+        if Task.isCancelled {
+            return .failure(code: ErrorCodes.bridgeError, message: "Request cancelled before forwarding")
+        }
+
+        let generation = await currentHealthGeneration(serverName: resolved.serverName)
+        let lockWatch: Task<UUID?, Never>?
+        do {
+            lockWatch = try await startDeviceLockWatch(
+                originalToolName: resolved.originalName,
+                args: args,
+                client: client
+            )
+        } catch {
+            if error is TimeoutError {
+                reportTimeout(serverName: resolved.serverName, operation: "device destination lookup", generation: generation)
+            }
+            return .failure(code: error is TimeoutError ? ErrorCodes.timeout : ErrorCodes.bridgeError,
+                message: "Device destination lookup failed: \(error). Request was not forwarded.")
+        }
         let result = await forwardToolCall(
             resolved: resolved,
             requestedName: toolName,
@@ -138,6 +192,12 @@ public actor RequestRouter {
         inFlightToolCalls[serverName, default: 0] > 0
     }
 
+    func toolTimeout(serverName: String, originalName: String) -> Int {
+        if let configured = toolTimeouts["\(serverName)__\(originalName)"] { return configured }
+        if serverName == "xcode-tools", Self.queryToolNames.contains(originalName) { return min(timeout, 30_000) }
+        return timeout
+    }
+
     /// 带超时转发 tool 调用到下游 client
     private func forwardToolCall(
         resolved: ResolvedName,
@@ -147,7 +207,7 @@ public actor RequestRouter {
     ) async -> RouteResult<ToolCallResult> {
         let requestGeneration = await currentHealthGeneration(serverName: resolved.serverName)
         let logName = resolved.canonicalName
-        let toolTimeout = toolTimeouts[logName] ?? timeout
+        let toolTimeout = toolTimeout(serverName: resolved.serverName, originalName: resolved.originalName)
         let metadata = toolLogMetadata(
             canonicalName: logName,
             requestedName: toolName,
@@ -340,7 +400,7 @@ public actor RequestRouter {
         originalToolName: String,
         args: [String: Value]?,
         client: Client
-    ) async -> Task<UUID?, Never>? {
+    ) async throws -> Task<UUID?, Never>? {
         guard let deviceLockMonitor,
             DeviceRunDestination.watchedToolNames.contains(originalToolName)
         else {
@@ -351,17 +411,17 @@ public actor RequestRouter {
         // 与本次调用指向同一 workspace，才能拿到同一个运行目标
         let workspaceArg = args?["workspaceIdentifier"]
         let listArgs = workspaceArg.map { ["workspaceIdentifier": $0] } ?? [:]
-        guard let destinations = await callListTool(DeviceRunDestination.listToolName, args: listArgs, client: client),
+        guard let destinations = try await callListTool(DeviceRunDestination.listToolName, args: listArgs, client: client),
             let deviceName = DeviceRunDestination.activePhysicalDeviceName(fromListOutput: destinations)
         else {
             return nil
         }
 
-        // 标识可以直接是路径；否则通过 workspace 列表换算，失败时由 gate 退化为立即关注
+        // 路径输入已归一化为 ID；通过列表取得构建日志 gate 需要的路径。
         let workspaceIdentifier = workspaceArg?.stringValue
         var workspacePath = workspaceIdentifier.flatMap { $0.hasPrefix("/") ? $0 : nil }
         if workspacePath == nil,
-            let workspaces = await callListTool(DeviceRunDestination.listWorkspacesToolName, args: [:], client: client)
+            let workspaces = try await callListTool(DeviceRunDestination.listWorkspacesToolName, args: [:], client: client)
         {
             workspacePath = DeviceRunDestination.workspacePath(identifier: workspaceIdentifier, fromListOutput: workspaces)
         }
@@ -384,7 +444,7 @@ public actor RequestRouter {
     }
 
     /// 调用上游查询类工具，返回第一段文本；失败或超时返回 nil。
-    private func callListTool(_ name: String, args: [String: Value], client: Client) async -> String? {
+    private func callListTool(_ name: String, args: [String: Value], client: Client) async throws -> String? {
         do {
             let logger = self.logger
             let result = try await withTimeout(destinationLookupTimeoutMs) {
@@ -395,6 +455,10 @@ public actor RequestRouter {
                 guard case .text(let text, _, _) = content else { return nil }
                 return text
             }.first
+        } catch is TimeoutError {
+            throw TimeoutError()
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             logger.debug("Device lock lookup failed", metadata: [
                 "tool": name,

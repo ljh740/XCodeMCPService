@@ -5,6 +5,23 @@ import Testing
 @Suite("IDMapper Tests")
 struct IDMapperTests {
 
+    @Test("Cancellation reuses the mapped ID and preserves the response mapping")
+    func cancellationMapping() throws {
+        let mapper = IDMapper()
+        _ = mapper.rewriteOutgoing(makeJSON(id: "unrelated"))
+        let sent = mapper.rewriteOutgoing(makeJSON(id: "target"))
+        let id = try #require(JSONRPCMessage.id(from: sent))
+        let cancel = Data(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"target","reason":"test"}}"#.utf8)
+        let rewritten = try #require(JSONRPCMessage.jsonObject(from: mapper.rewriteOutgoing(cancel)))
+        let params = try #require(rewritten["params"] as? [String: Any])
+        #expect(JSONRPCID(jsonValue: params["requestId"]!) == id)
+        #expect(params["reason"] as? String == "test")
+        #expect(rewritten["id"] == nil)
+        let response = mapper.rewriteIncoming(makeJSON(id: 2))
+        #expect(JSONRPCMessage.id(from: response) == .string("target"))
+        #expect(mapper.rewriteOutgoing(cancel) == cancel)
+    }
+
     private func makeJSON(id: Any, method: String = "test") -> Data {
         if let strId = id as? String {
             return Data(#"{"jsonrpc":"2.0","id":"\#(strId)","method":"\#(method)"}"#.utf8)

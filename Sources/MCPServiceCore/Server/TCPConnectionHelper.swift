@@ -68,6 +68,16 @@ enum TCPConnectionHelper {
         return headerData + additionalData
     }
 
+    static func watchDisconnect(on connection: NWConnection, onDisconnect: @escaping @Sendable () -> Void) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { _, _, complete, error in
+            if complete || error != nil {
+                onDisconnect()
+            } else {
+                watchDisconnect(on: connection, onDisconnect: onDisconnect)
+            }
+        }
+    }
+
     /// 发送数据到连接
     static func sendData(_ data: Data, on connection: NWConnection) async throws {
         try await withCheckedThrowingContinuation {

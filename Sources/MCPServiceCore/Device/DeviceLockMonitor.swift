@@ -135,11 +135,35 @@ enum DeviceRunDestination {
     /// 解析 `XcodeListWorkspaces` 的文本，得到指定 workspace 的路径；
     /// 未指定标识时仅在唯一打开的 workspace 下返回其路径。
     static func workspacePath(identifier: String?, fromListOutput text: String) -> String? {
-        let entries: [(identifier: String, path: String)] = text
+        let entries = workspaceEntries(fromListOutput: text)
+        guard let identifier else {
+            return entries.count == 1 ? entries[0].path : nil
+        }
+        return entries.first { $0.identifier == identifier }?.path
+    }
+
+    static func workspaceIdentifier(path: String, fromListOutput text: String) -> String? {
+        // 不按文件名猜测；同名工程可能同时打开。
+        guard path.hasPrefix("/") || path.hasPrefix("file://") || path.hasPrefix("~/") else { return nil }
+        func normalized(_ path: String) -> String {
+            let expanded = (path as NSString).expandingTildeInPath
+            let url = path.hasPrefix("file://") ? URL(string: path) : URL(fileURLWithPath: expanded)
+            return url?.standardizedFileURL.resolvingSymlinksInPath().path ?? path
+        }
+        let matches = workspaceEntries(fromListOutput: text).filter { normalized($0.path) == normalized(path) }
+        return matches.count == 1 ? matches[0].identifier : nil
+    }
+
+    private static func workspaceEntries(fromListOutput text: String) -> [(identifier: String, path: String)] {
+        // 直接绑定 Service 时，工具文本可能是 {"message": "..."}，由 JSON 解码处理转义。
+        struct Payload: Decodable { let message: String }
+        let decoded = (try? JSONDecoder().decode(Payload.self, from: Data(text.utf8)))?.message ?? text
+        return decoded
             .split(whereSeparator: \.isNewline)
             .compactMap { line in
                 guard let idRange = line.range(of: "workspaceIdentifier: "),
-                    let pathRange = line.range(of: ", workspacePath: ")
+                    let pathRange = line.range(of: ", workspacePath: "),
+                    idRange.upperBound <= pathRange.lowerBound
                 else {
                     return nil
                 }
@@ -147,10 +171,6 @@ enum DeviceRunDestination {
                 let path = String(line[pathRange.upperBound...]).trimmingCharacters(in: .whitespaces)
                 return (identifier, path)
             }
-        guard let identifier else {
-            return entries.count == 1 ? entries[0].path : nil
-        }
-        return entries.first { $0.identifier == identifier }?.path
     }
 
     /// 解析 `XcodeListRunDestinations` 的 JSON 文本，活跃目标是 iOS 系真机时返回其名称。

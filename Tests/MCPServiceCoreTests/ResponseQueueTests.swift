@@ -6,6 +6,21 @@ import Testing
 @Suite("ResponseQueue Tests")
 struct ResponseQueueTests {
 
+    @Test("Cancelling one waiter drops its late response and leaves other requests usable")
+    func cancelWaiter() async throws {
+        let (queue, _, transport) = try await makeQueue()
+        let waiting = Task { try await queue.waitForResponse(id: .string("cancelled"), timeoutMs: 30_000) }
+        try await Task.sleep(for: .milliseconds(20))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        try await transport.send(makeResponse(id: "cancelled", value: "late"))
+        let valid = try makeResponse(id: "other", value: "ok")
+        try await transport.send(valid)
+        #expect(try await queue.waitForResponse(id: .string("other"), timeoutMs: 1000) == valid)
+        #expect(await queue.getMetrics().dropped == 1)
+        await queue.stop()
+    }
+
     private func makeQueue() async throws -> (
         queue: ResponseQueue,
         clientTransport: InMemoryTransport,

@@ -1,9 +1,38 @@
 import Foundation
 import Testing
+import MCP
 @testable import MCPServiceCore
 
 @Suite("Runtime Health Timeout Reporting")
 struct RuntimeHealthTimeoutTests {
+
+    @Test("A business timeout rebuilds a connection whose ping still succeeds")
+    func timeoutDespiteSuccessfulPing() async throws {
+        let (clientTransport, serverTransport) = await InMemoryTransport.createConnectedPair()
+        let server = Server(name: "HealthyPing", version: "1", capabilities: .init())
+        try await server.start(transport: serverTransport)
+        let client = Client(name: "test", version: "1")
+        _ = try await client.connect(transport: clientTransport)
+        let mock = MockStdioClientManager()
+        await mock.addActiveServer("xcode-tools")
+        await mock.setClient(client, forServer: "xcode-tools")
+        let policy = RestartPolicy(backoffBaseMs: 1, backoffMaxMs: 2, healthCheckIntervalMs: 5, hangTimeoutMs: 500, hangThreshold: 2)
+        let manager = ProcessLifecycleManager(clientManager: mock, policy: policy)
+        await manager.monitorAll()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await manager.getProcessState(serverName: "xcode-tools")?.lastHealthCheckAt == nil {
+            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await mock.startCallCount == 0)
+        let generation = await manager.currentHealthGeneration(serverName: "xcode-tools")
+        await manager.recordRequestTimeout(serverName: "xcode-tools", operation: "tool:XcodeListWorkspaces", generation: generation)
+        #expect(await mock.startCallCount == 1)
+        #expect(await manager.currentHealthGeneration(serverName: "xcode-tools") == 2)
+        await manager.dispose()
+        await client.disconnect()
+        await server.stop()
+    }
 
     @Test("Request timeout failures trigger hang reconnection")
     func requestTimeoutTriggersReconnect() async throws {
@@ -35,7 +64,8 @@ struct RuntimeHealthTimeoutTests {
             generation: initialGeneration
         )
         let stateAfterFirstTimeout = await manager.getProcessState(serverName: "xcode-tools")
-        #expect(stateAfterFirstTimeout?.consecutiveHealthFailures == 1)
+        #expect(stateAfterFirstTimeout?.consecutiveHealthFailures == 0)
+        #expect(await mock.startCallCount == 1)
 
         await manager.recordRequestTimeout(
             serverName: "xcode-tools",
